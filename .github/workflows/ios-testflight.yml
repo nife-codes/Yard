@@ -75,6 +75,7 @@ jobs:
             -archivePath "build/Yard.xcarchive" \
             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            ENABLE_ON_DEMAND_RESOURCES=NO \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" \
             -authenticationKeyID "$ASC_KEY_ID" \
