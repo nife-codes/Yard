@@ -19,7 +19,8 @@ jobs:
 
       - name: Select Xcode 26
         run: |
-          sudo xcode-select -s $(ls -d /Applications/Xcode_26*.app | head -1)/Contents/Developer
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s $(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer
           xcodebuild -version
 
       - name: Install XcodeGen and generate Xcode project
@@ -75,7 +76,6 @@ jobs:
             -archivePath "build/Yard.xcarchive" \
             CURRENT_PROJECT_VERSION="$BUILD_NUM" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            ENABLE_ON_DEMAND_RESOURCES=NO \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" \
             -authenticationKeyID "$ASC_KEY_ID" \
