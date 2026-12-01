@@ -24,7 +24,15 @@ final class CheckoutModel {
     var region: String = ""
     var postcode: String = ""
     var country: String
-    /// brandId → chosen service ("standard" / "express" / "pickup").
+    /// The device location, kept with the address when the shopper filled it from there ("Use my
+    /// current location") and sent on to the courier (`address.lat/lng`, `shipTo.lat/lng`);
+    /// `geoCity` is the city it was filled with, so typing another city (or clearing the street)
+    /// drops coordinates that no longer match (website `keepCoordsIfSamePlace`).
+    private(set) var lat: Double?
+    private(set) var lng: Double?
+    private(set) var geoCity: String?
+    /// brandId → chosen option key ("standard" / "express" / "pickup", or "c:{courier}:{service}"
+    /// for a live courier rate).
     var choices: [String: String] = [:]
     var method: BagPaymentMethod = .card
     /// Set once Pay was tapped: every field's error shows from then on.
@@ -35,6 +43,12 @@ final class CheckoutModel {
     // MARK: Remote
 
     let quotes: BagQuoteLoader
+    /// Live courier quotes (POST /api/shipping/quote with the address) for the brands that ship by
+    /// courier, by brandId. They count only for `courierKey` (the address and bag they answer).
+    private(set) var courierQuotes: [String: BagGroupQuote] = [:]
+    private(set) var courierLoading: Bool = false
+    private(set) var courierError: APIError?
+    private(set) var courierLoadedKey: String?
     private(set) var options: BagCheckoutOptions?
     private(set) var optionsFailed: Bool = false
     /// The shopper's display currency (CartStore.currency); the checkout may charge in another.
@@ -86,11 +100,17 @@ final class CheckoutModel {
             postcode = draft.postcode
             if BagMarkets.isSupported(draft.country) { country = draft.country }
         }
+        // Checkout delivers only inside Yard's delivery area: a shopper browsing as the US starts on Nigeria.
+        country = DeliveryArea.checkoutCountry(country, area: deliveryCountries)
     }
 
     // MARK: Derived
 
     var countryInfo: BagCountry { BagMarkets.country(country) }
+    /// Where Yard delivers (GET /api/checkout/options `deliveryCountries`; Nigeria until it loads).
+    var deliveryCountries: [String] { options?.deliveryCountries ?? BagCheckoutOptions.cached?.deliveryCountries ?? DeliveryArea.defaultCountries }
+    /// The Country field: a fixed "Nigeria" with its note, or a picker of the area's countries.
+    var countryField: (options: [String], fixed: String?, note: String) { DeliveryArea.countryField(deliveryCountries) }
     var provider: String { options?.provider ?? "paystack" }
     var providerName: String { BagMarkets.providerName(provider) }
     var optionsReady: Bool { options != nil || optionsFailed }
@@ -121,8 +141,33 @@ final class CheckoutModel {
     /// The cart priced in the charge currency (from the quote read).
     var cart: Cart? { quotes.cart }
 
+    /// VAT and the buyer service fee config the server charges with (defaults until it loads).
+    var chargesConfig: ChargesConfig { options?.charges ?? .defaults }
+
+    /// The brands whose parcel is priced by a live courier (GET /api/cart marks them pending).
+    var courierBrandIds: [String] {
+        guard let cart else { return [] }
+        return cart.groups.map { $0.brandId }.filter { quotes.quote(for: $0)?.courierPending == true }
+    }
+
+    /// A brand's quote: the live courier one once it answers this address, else the cart's.
+    func quote(for brandId: String) -> BagGroupQuote? {
+        if let q = courierQuotes[brandId], let key = courierKey, key == courierLoadedKey { return q }
+        return quotes.quote(for: brandId)
+    }
+
     func option(for brandId: String) -> BagQuoteOption? {
-        quotes.quote(for: brandId)?.option(for: choices[brandId])
+        quote(for: brandId)?.option(for: choices[brandId])
+    }
+
+    /// Where a courier brand's prices are (the same for every courier brand in the bag).
+    func courierState(for brandId: String) -> BagCourierState {
+        guard courierBrandIds.contains(brandId) else { return .notCourier }
+        guard let key = courierKey else { return .waitingForAddress }
+        if key == courierLoadedKey, courierQuotes[brandId] != nil { return .ready }
+        if courierLoading { return .loading }
+        if let e = courierError { return .failed(e.message) }
+        return .loading
     }
 
     /// Shipping across brands, or nil until every brand has an option.
@@ -130,15 +175,32 @@ final class CheckoutModel {
         guard let cart, !cart.groups.isEmpty else { return nil }
         var sum = 0
         for g in cart.groups {
-            guard let q = quotes.quote(for: g.brandId), !q.unavailable, let o = q.option(for: choices[g.brandId]) else { return nil }
-            sum += o.free ? 0 : o.priceMinor
+            guard let q = quote(for: g.brandId), !q.unavailable, let o = q.option(for: choices[g.brandId]) else { return nil }
+            sum += o.chargedMinor
         }
         return sum
     }
 
+    /// Items, delivery (0 until known: it's pass-through, outside the VAT base), the service fee
+    /// and VAT for the delivery country, priced like the server (src/lib/charges.ts).
+    var charges: ChargeBreakdown? {
+        guard let cart else { return nil }
+        return Charges.compute(itemsMinor: cart.subtotalMinor, deliveryMinor: shippingMinor ?? 0, currency: cart.currency, country: country, config: chargesConfig)
+    }
+
+    /// Items + delivery + service fee + VAT: the `expectedTotalMinor` Pay sends. Nil until
+    /// shipping is known for every brand.
     var totalMinor: Int? {
-        guard let cart, let shipping = shippingMinor else { return nil }
-        return cart.subtotalMinor + shipping
+        guard shippingMinor != nil, let charges else { return nil }
+        return charges.totalMinor
+    }
+
+    /// Any courier brand still waiting for its price (no address yet, or the courier is answering).
+    var shippingAfterAddress: Bool {
+        courierBrandIds.contains { id in
+            let state = courierState(for: id)
+            return state == .waitingForAddress || state == .loading
+        }
     }
 
     /// Why Pay can't go yet because of shipping or the cart (the website's shippingBlock).
@@ -151,18 +213,36 @@ final class CheckoutModel {
             return "Some pieces in your bag aren't available any more. Remove them to continue."
         }
         for g in cart.groups {
-            guard let q = quotes.quote(for: g.brandId) else { return "Shipping isn't ready for every brand yet." }
+            let brand = brandName(for: g)
+            switch courierState(for: g.brandId) {
+            case .waitingForAddress:
+                return "\(brand) ships by courier, priced once your address is in."
+            case .loading:
+                return "Getting courier prices for \(brand)…"
+            case .failed:
+                return "Couldn't get courier prices for \(brand). Retry to continue."
+            case .notCourier, .ready:
+                break
+            }
+            guard let q = quote(for: g.brandId) else { return "Shipping isn't ready for every brand yet." }
             if q.unavailable || q.option(for: choices[g.brandId]) == nil {
-                let brand = brandName(for: g)
-                return "\(brand) doesn't ship to \(countryInfo.name). Remove its pieces or change the delivery country."
+                if q.courierAtCheckout {
+                    return "\(brand) ships by courier. \(q.reason ?? "Its courier price isn't ready yet.")"
+                }
+                return brandGapMessage(brand)
             }
         }
         return nil
     }
 
+    /// "Lagos Uniform doesn't ship to Nigeria. Remove its pieces to continue." (a brand's own gap inside the area).
+    func brandGapMessage(_ brand: String) -> String {
+        DeliveryArea.brandGapMessage(brand: brand, countryName: countryInfo.name, area: deliveryCountries)
+    }
+
     func brandName(for group: CartGroup) -> String {
         if let cart, let n = cart.lines(in: group).first(where: { !($0.brandName ?? "").isEmpty })?.brandName { return n }
-        if let q = quotes.quote(for: group.brandId), !q.brandName.isEmpty { return q.brandName }
+        if let q = quote(for: group.brandId), !q.brandName.isEmpty { return q.brandName }
         return "This brand"
     }
 
@@ -221,8 +301,50 @@ final class CheckoutModel {
         return serverFieldErrors[key]
     }
 
+    // MARK: Use my current location
+
+    /// The coordinates to send with the address: only while it is still the place they were taken.
+    var coordinates: (lat: Double, lng: Double)? {
+        guard let lat, let lng, AddressLocate.keepsCoords(geoCity: geoCity, city: city, line1: line1) else { return nil }
+        return (lat, lng)
+    }
+
+    /// Drops the coordinates for good once the address is no longer their place (the view calls it
+    /// when the street or the city changes).
+    func dropStaleCoords() {
+        guard lat != nil || lng != nil else { return }
+        if !AddressLocate.keepsCoords(geoCity: geoCity, city: city, line1: line1) { clearCoords() }
+    }
+
+    private func clearCoords() {
+        lat = nil
+        lng = nil
+        geoCity = nil
+    }
+
+    /// "Use my current location": fills the empty address fields only and keeps the coordinates for
+    /// the courier when the city is the found one. Returns what to say.
+    func fillFromLocation(_ fix: GeoFix) -> LocateFill {
+        let result = AddressLocate.fillCheckout(fix, country: countryInfo, line1: line1, city: city, region: region, postcode: postcode, area: deliveryCountries)
+        if case .filled(let values, let keepsCoords, let foundCity, _) = result {
+            if let v = values["line1"] { line1 = v }
+            if let v = values["city"] { city = v }
+            if let v = values["region"] { region = v }
+            if let v = values["postcode"] { postcode = v }
+            if keepsCoords {
+                lat = fix.lat
+                lng = fix.lng
+                geoCity = foundCity
+            } else {
+                clearCoords()
+            }
+        }
+        return result
+    }
+
     func changeCountry(_ code: String) {
-        guard code != country else { return }
+        guard code != country, DeliveryArea.delivers(to: code, area: deliveryCountries) else { return }
+        clearCoords()
         country = code
         region = ""
         postcode = ""
@@ -233,8 +355,18 @@ final class CheckoutModel {
 
     func loadOptions() async {
         do {
-            options = try await APIClient.shared.get("/api/checkout/options", as: BagCheckoutOptions.self)
+            let loaded = try await APIClient.shared.get("/api/checkout/options", as: BagCheckoutOptions.self)
+            options = loaded
+            BagCheckoutOptions.cached = loaded
             optionsFailed = false
+            // The area may differ from what checkout started with: keep the country inside it.
+            let inArea = DeliveryArea.checkoutCountry(country, area: loaded.deliveryCountries)
+            if inArea != country {
+                clearCoords()
+                country = inArea
+                region = ""
+                postcode = ""
+            }
         } catch {
             if let api = error as? APIError, api.isCancelled { return }
             optionsFailed = true
@@ -243,6 +375,95 @@ final class CheckoutModel {
 
     func loadQuotes() async {
         await quotes.load(currency: chargeCurrency, to: country, city: quoteCity)
+    }
+
+    // MARK: Live courier quotes
+
+    /// The delivery address as Pay sends it (`shipTo`); nil until contact and address pass the
+    /// local rules (with a phone: no phone, no courier rates).
+    var shipToValue: BagStartCheckoutBody.ShipTo? {
+        guard localErrors.isEmpty else { return nil }
+        return makeShipTo()
+    }
+
+    private func makeShipTo() -> BagStartCheckoutBody.ShipTo {
+        let rules = countryInfo
+        let phoneValue = BagMarkets.parsePhone(phone, country: rules) ?? phone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let street = [line1, line2]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+        let pc = postcode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return BagStartCheckoutBody.ShipTo(
+            name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
+            line1: String(street.prefix(120)),
+            city: String(BagMarkets.cityLine(city: city, region: region).prefix(60)),
+            postalCode: pc.isEmpty ? nil : String(pc.prefix(20)),
+            country: country,
+            phone: phoneValue.isEmpty ? nil : phoneValue,
+            lat: coordinates?.lat,
+            lng: coordinates?.lng
+        )
+    }
+
+    /// The live courier quote request for the courier brands and this address (nil: nothing to ask).
+    var courierRequest: BagShippingQuoteBody? {
+        guard let cart, quotes.loadedKey != nil else { return nil }
+        let ids = courierBrandIds
+        guard !ids.isEmpty, let shipTo = shipToValue, let phone = shipTo.phone, phone.count >= 6 else { return nil }
+        var groups: [BagShippingQuoteBody.Group] = []
+        for g in cart.groups where ids.contains(g.brandId) {
+            let lines: [BagShippingQuoteBody.Line] = cart.lines(in: g).compactMap { l in
+                guard let productId = l.productId, !l.isUnavailable else { return nil }
+                return BagShippingQuoteBody.Line(productId: productId, variantId: l.variantId, qty: min(20, max(1, l.qty)))
+            }
+            if !lines.isEmpty { groups.append(BagShippingQuoteBody.Group(brandId: g.brandId, lines: lines)) }
+        }
+        guard !groups.isEmpty else { return nil }
+        let address = BagShippingQuoteBody.Address(name: shipTo.name, phone: phone, line1: shipTo.line1, city: shipTo.city, postcode: shipTo.postalCode, lat: shipTo.lat, lng: shipTo.lng)
+        return BagShippingQuoteBody(to: country, city: quoteCity, currency: chargeCurrency, groups: groups, address: address)
+    }
+
+    /// Identifies `courierRequest` (nil when there's none): the courier quotes count only for it.
+    var courierKey: String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let body = courierRequest, let data = try? encoder.encode(body) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Asks the courier for this address (POST /api/shipping/quote with `address`). Without a
+    /// request (no courier brand, or the address isn't complete) the old answer is dropped.
+    func loadCourierQuotes() async {
+        guard let body = courierRequest, let key = courierKey else {
+            courierQuotes = [:]
+            courierLoadedKey = nil
+            courierError = nil
+            return
+        }
+        courierLoading = true
+        courierError = nil
+        defer { courierLoading = false }
+        do {
+            let answer: BagShippingQuoteResponse = try await APIClient.shared.post("/api/shipping/quote", body: body, as: BagShippingQuoteResponse.self)
+            var map: [String: BagGroupQuote] = [:]
+            for g in answer.groups { map[g.brandId] = g }
+            // The address or bag changed while this was in flight: a newer request follows.
+            guard courierKey == key else { return }
+            courierQuotes = map
+            courierLoadedKey = key
+            // A courier brand the courier couldn't price falls back to its store pickup.
+            for (brandId, q) in map {
+                if let picked = choices[brandId], q.options.contains(where: { $0.available && $0.optionKey == picked }) { continue }
+                choices[brandId] = nil
+            }
+        } catch let e as APIError {
+            if e.isCancelled { return }
+            courierError = e
+        } catch {
+            if error is CancellationError { return }
+            courierError = APIError.network(error)
+        }
     }
 
     // MARK: Pay
@@ -277,25 +498,11 @@ final class CheckoutModel {
         CheckoutDraft(name: name, phone: phone, line1: line1, line2: line2, city: city, region: region, postcode: postcode, country: country).save()
         BagMarkets.shipToCity = city
 
-        let rules = countryInfo
-        let phoneValue = BagMarkets.parsePhone(phone, country: rules) ?? phone.trimmingCharacters(in: .whitespacesAndNewlines)
-        let street = [line1, line2]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: ", ")
-        let pc = postcode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let shipTo = BagStartCheckoutBody.ShipTo(
-            name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)),
-            line1: String(street.prefix(120)),
-            city: String(BagMarkets.cityLine(city: city, region: region).prefix(60)),
-            postalCode: pc.isEmpty ? nil : String(pc.prefix(20)),
-            country: country,
-            phone: phoneValue.isEmpty ? nil : phoneValue
-        )
+        let shipTo = makeShipTo()
         var shipping: [BagStartCheckoutBody.Choice] = []
         for g in cart.groups {
             guard let o = option(for: g.brandId) else { continue }
-            shipping.append(BagStartCheckoutBody.Choice(brandId: g.brandId, service: o.service))
+            shipping.append(BagStartCheckoutBody.Choice(brandId: g.brandId, option: o))
         }
         var body = BagStartCheckoutBody(idempotencyKey: "", currency: chargeCurrency, shipTo: shipTo, shipping: shipping, expectedTotalMinor: nil, paymentMethod: nil)
 
@@ -334,12 +541,12 @@ final class CheckoutModel {
         }
         if e.isConflict {
             placeError = e.message
-            Task { @MainActor in await self.loadQuotes() }
+            Task { @MainActor in await self.reloadAllQuotes() }
             return
         }
         if e.status == 400, e.fields.keys.contains(where: { $0.hasPrefix("shipping.") }) {
             placeError = "Your cart changed since you last looked. Check it and place your order again."
-            Task { @MainActor in await self.loadQuotes() }
+            Task { @MainActor in await self.reloadAllQuotes() }
             return
         }
         if e.status == 0 {
@@ -360,6 +567,12 @@ final class CheckoutModel {
             let m = e.message.hasSuffix(".") ? String(e.message.dropLast()) : e.message
             placeError = "\(m). Nothing was placed."
         }
+    }
+
+    /// The cart's quotes, then the courier's for the address (after a "prices changed" answer).
+    func reloadAllQuotes() async {
+        await loadQuotes()
+        await loadCourierQuotes()
     }
 
     private func handleStarted(_ checkout: BagCheckout) {

@@ -16,6 +16,10 @@ struct BagView: View {
     @State private var shipTo: String = BagMarkets.shipTo
     @State private var checkoutTaps: Int = 0
     @State private var removedTaps: Int = 0
+    /// VAT and the buyer service fee the server charges (GET /api/checkout/options `charges`).
+    @State private var charges: ChargesConfig = .defaults
+    /// Where Yard delivers (GET /api/checkout/options `deliveryCountries`; Nigeria until it loads).
+    @State private var deliveryCountries: [String] = DeliveryArea.defaultCountries
 
     init() {
         _quotes = State(initialValue: BagQuoteLoader())
@@ -32,13 +36,18 @@ struct BagView: View {
             .yardScreenBackground()
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
+            .yardTopChrome()
             .onAppear {
                 // The checkout may have changed the country (CheckoutModel.changeCountry).
                 let saved: String = BagMarkets.shipTo
                 if saved != shipTo { shipTo = saved }
             }
             .task { await cart.load() }
+            .task {
+                let options = await BagCheckoutOptions.loadShared()
+                charges = options?.charges ?? .defaults
+                deliveryCountries = options?.deliveryCountries ?? DeliveryArea.defaultCountries
+            }
             .task(id: quoteKey) { await loadQuotes() }
             .onChange(of: shipTo) { _, newValue in
                 BagMarkets.shipTo = newValue
@@ -112,7 +121,8 @@ struct BagView: View {
                         currency: c.currency,
                         quote: quote,
                         isLoading: quotes.isLoading,
-                        countryName: BagMarkets.country(shipTo).name
+                        countryName: BagMarkets.country(shipTo).name,
+                        outsideLine: outsideLine
                     )
                     .listRowBackground(Color.yard.surface)
                     .listRowSeparatorTint(Color.yard.line)
@@ -132,7 +142,14 @@ struct BagView: View {
             }
 
             Section {
-                Text("Taxes aren't calculated in this build. Import duties, if any, are collected by the courier on delivery. Delivery dates are estimates, not guarantees.")
+                summary(c)
+                    .listRowBackground(Color.yard.surface)
+            } header: {
+                BagGroupHeader(name: "Summary", pieces: nil, showsAvatar: false)
+            }
+
+            Section {
+                Text(footnote(c))
                     .font(.yardCaption)
                     .foregroundStyle(Color.yard.ink3)
                     .listRowBackground(Color.clear)
@@ -215,10 +232,78 @@ struct BagView: View {
         .accessibilityLabel(Text("Delivery country, \(BagMarkets.country(shipTo).name)"))
     }
 
+    // MARK: Summary
+
+    /// The bag's charges for the delivery country it prices for (the website's priceCart): the
+    /// service fee on the items, VAT on items + fee for delivery in Nigeria in NGN. Delivery is
+    /// pass-through, so these are known before shipping is.
+    private func breakdown(_ c: Cart) -> ChargeBreakdown {
+        Charges.compute(itemsMinor: c.subtotalMinor, deliveryMinor: shippingTotal(c) ?? 0, currency: c.currency, country: shipTo, config: charges)
+    }
+
+    /// "Delivers within Nigeria only for now" when Yard doesn't deliver to the bag's country, else nil.
+    /// Information, not an error: the bag keeps working and checkout takes an address inside the area.
+    private var outsideLine: String? {
+        DeliveryArea.outsideLine(country: shipTo, area: deliveryCountries)
+    }
+
+    /// A courier brand's parcel waits for the address (priced at checkout).
+    private func shippingAtCheckout(_ c: Cart) -> Bool {
+        c.groups.contains { quotes.quote(for: $0.brandId)?.isPricedAtCheckout == true }
+    }
+
+    private func summary(_ c: Cart) -> some View {
+        let shipping = shippingTotal(c)
+        let b = breakdown(c)
+        return VStack(alignment: .leading, spacing: Spacing.s) {
+            BagSummaryRow(title: "Subtotal") {
+                PriceText(minor: c.subtotalMinor, currency: c.currency, font: .yardBodyEmphasis)
+            }
+            BagSummaryRow(title: c.groups.count == 1 ? "Shipping" : "Shipping, \(plural(c.groups.count, "brand"))") {
+                if let shipping {
+                    if shipping == 0 {
+                        Text("Free").font(.yardBodyEmphasis).foregroundStyle(Color.yard.success)
+                    } else {
+                        PriceText(minor: shipping, currency: c.currency, font: .yardBodyEmphasis)
+                    }
+                } else if quotes.isLoading {
+                    Skeleton(shape: .capsule).frame(width: 56, height: 14)
+                } else if shippingAtCheckout(c) || outsideLine != nil {
+                    Text("At checkout").font(.yardCallout).foregroundStyle(Color.yard.ink2)
+                } else {
+                    Text("—").font(.yardBodyEmphasis).foregroundStyle(Color.yard.ink3)
+                }
+            }
+            if b.serviceFeeMinor > 0 {
+                BagSummaryRow(title: "Service fee") {
+                    PriceText(minor: b.serviceFeeMinor, currency: c.currency, font: .yardBodyEmphasis)
+                }
+            }
+            if b.vatRateBps > 0 {
+                BagSummaryRow(title: Charges.vatLabel(b.vatRateBps)) {
+                    PriceText(minor: b.vatMinor, currency: c.currency, font: .yardBodyEmphasis)
+                }
+            }
+        }
+        .padding(.vertical, Spacing.xs)
+    }
+
+    private func footnote(_ c: Cart) -> String {
+        let b = breakdown(c)
+        let vat = Charges.vatNote(applies: b.vatRateBps > 0, configuredBps: charges.vatRateBps).map { $0 + " " } ?? ""
+        let country = BagMarkets.country(shipTo).name
+        let where_ = outsideLine != nil
+            ? "Shipping is priced at checkout, for a delivery address in \(DeliveryArea.names(deliveryCountries))."
+            : shippingAtCheckout(c) ? "Shipping to \(country) is priced at checkout." : "Shipping priced for delivery to \(country)."
+        return "\(vat)\(where_) Import duties, if any, are collected by the courier on delivery. Delivery dates are estimates, not guarantees."
+    }
+
     // MARK: Bottom bar
 
     private func bottomBar(_ c: Cart) -> some View {
         let shipping = shippingTotal(c)
+        let b = breakdown(c)
+        let extras = b.serviceFeeMinor + b.vatMinor
         let blocked = c.lines.contains { $0.isUnavailable }
         return VStack(spacing: Spacing.s) {
             if blocked {
@@ -229,10 +314,12 @@ struct BagView: View {
             }
             HStack(spacing: Spacing.m) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(shipping == nil ? "Subtotal" : "Total"), \(plural(c.itemCount, "item"))")
+                    // Until every brand's delivery is priced: the items plus the fee and VAT (known
+                    // already), "before delivery"; then the total checkout charges.
+                    Text("\(shipping != nil ? "Total" : (extras > 0 ? "Before delivery" : "Subtotal")), \(plural(c.itemCount, "item"))")
                         .font(.yardCaption)
                         .foregroundStyle(Color.yard.ink2)
-                    PriceText(minor: c.subtotalMinor + (shipping ?? 0), currency: c.currency, font: .yardNumber(22))
+                    PriceText(minor: shipping != nil ? b.totalMinor : c.subtotalMinor + extras, currency: c.currency, font: .yardNumber(22))
                         .contentTransition(.numericText())
                 }
                 Spacer(minLength: Spacing.s)
@@ -301,7 +388,7 @@ struct BagView: View {
         var sum = 0
         for g in c.groups {
             guard let q = quotes.quote(for: g.brandId), !q.unavailable, let o = q.option(for: nil) else { return nil }
-            sum += o.free ? 0 : o.priceMinor
+            sum += o.chargedMinor
         }
         return sum
     }
@@ -399,10 +486,13 @@ struct BagLineRow: View {
 struct BagGroupHeader: View {
     let name: String
     let pieces: Int?
+    var showsAvatar: Bool = true
 
     var body: some View {
         HStack(spacing: Spacing.s) {
-            BrandAvatar(name: name, size: 24)
+            if showsAvatar {
+                BrandAvatar(name: name, size: 24)
+            }
             Text(name)
                 .font(.yardHeadline)
                 .foregroundStyle(Color.yard.ink)
@@ -427,6 +517,8 @@ struct BagGroupFooter: View {
     let quote: BagGroupQuote?
     let isLoading: Bool
     let countryName: String
+    /// "Delivers within Nigeria only for now" when Yard doesn't deliver to the bag's country.
+    var outsideLine: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
@@ -444,8 +536,30 @@ struct BagGroupFooter: View {
 
     @ViewBuilder
     private var shipping: some View {
-        if let quote {
-            if quote.unavailable || quote.option(for: nil) == nil {
+        if let outsideLine {
+            // Outside Yard's delivery area: a quiet line, never "Doesn't ship to …" or "Remove its pieces".
+            Label(outsideLine, systemImage: "truck.box")
+                .font(.yardCaption)
+                .foregroundStyle(Color.yard.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let quote {
+            if quote.isPricedAtCheckout && quote.option(for: nil) == nil {
+                // Ships by courier: the courier prices the parcel once the address is in.
+                HStack {
+                    Text("Courier, priced at checkout")
+                        .font(.yardCallout)
+                        .foregroundStyle(Color.yard.ink2)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("At checkout")
+                        .font(.yardBodyEmphasis)
+                        .foregroundStyle(Color.yard.ink)
+                }
+                Text("Ships by courier: the courier prices delivery at checkout, once your address is in.")
+                    .font(.yardCaption)
+                    .foregroundStyle(Color.yard.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if quote.unavailable || quote.option(for: nil) == nil {
                 let raw: String = quote.reason ?? "Doesn't ship to \(countryName)"
                 let reason: String = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
                 Text("\(reason). Remove its pieces or change the delivery country at checkout.")
@@ -481,6 +595,27 @@ struct BagGroupFooter: View {
             Text("Shipping is calculated at checkout")
                 .font(.yardCaption)
                 .foregroundStyle(Color.yard.ink3)
+        }
+    }
+}
+
+/// A label and value line in the bag's summary.
+struct BagSummaryRow<Value: View>: View {
+    let title: String
+    @ViewBuilder let value: () -> Value
+
+    init(title: String, @ViewBuilder value: @escaping () -> Value) {
+        self.title = title
+        self.value = value
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.yardCallout)
+                .foregroundStyle(Color.yard.ink2)
+            Spacer(minLength: Spacing.s)
+            value()
         }
     }
 }
@@ -535,6 +670,7 @@ struct BagSkeleton: View {
                     .yardCard()
                 }
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
         }
         .scrollDisabled(true)

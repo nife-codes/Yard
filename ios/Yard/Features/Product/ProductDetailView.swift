@@ -46,7 +46,7 @@ struct ProductDetailView: View {
             .background(Color.yard.bg.ignoresSafeArea())
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(Color.yard.bg, for: .navigationBar)
+            .yardTopChrome()
             .toolbar { toolbarContent }
             .task(id: slug) {
                 if model.product == nil {
@@ -134,6 +134,7 @@ struct ProductDetailView: View {
 
                 rails(product)
             }
+            .yardScrollEdgeProbe()
             .padding(.top, Spacing.s)
             .padding(.bottom, Spacing.xxl)
         }
@@ -172,7 +173,7 @@ struct ProductDetailView: View {
                 router.push(.brand(handle: brand.handle))
             } label: {
                 HStack(spacing: Spacing.m) {
-                    BrandAvatar(name: brand.name, size: 44, verified: brand.verified)
+                    BrandAvatar(name: brand.name, logoURL: brand.logoURL, size: 44, verified: brand.verified)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: Spacing.xs) {
                             Text(brand.name)
@@ -463,7 +464,7 @@ struct ProductDetailView: View {
                 }
                 .padding(.top, Spacing.xs)
 
-                if let e = model.estimate, !e.unavailable {
+                if let e = model.estimate, !e.unavailable, model.outsideDeliveryLine == nil {
                     Text("Estimates, not guarantees. They skip weekends and public holidays.")
                         .font(.yardCaption)
                         .foregroundStyle(Color.yard.ink3)
@@ -476,7 +477,10 @@ struct ProductDetailView: View {
     @ViewBuilder
     private func deliveryEstimateRows(_ product: Product, action: ProductBuyAction, brandName: String) -> some View {
         let country = ProductDetailView.countryName(model.estimateCountry)
-        if model.estimateLoading && model.estimate == nil {
+        if let outside = model.outsideDeliveryLine, !model.estimateLoading {
+            // Outside Yard's delivery area: information, not "Doesn't ship to United States".
+            detailRow(systemImage: "truck.box", text: outside)
+        } else if model.estimateLoading && model.estimate == nil {
             HStack(spacing: Spacing.m) {
                 Image(systemName: "truck.box")
                     .font(.system(size: 14, weight: .medium))
@@ -882,6 +886,7 @@ struct ProductDetailSkeleton: View {
                 }
                 .padding(.horizontal, Spacing.gutter)
             }
+            .yardScrollEdgeProbe()
             .padding(.top, Spacing.s)
         }
         .scrollDisabled(true)

@@ -176,6 +176,7 @@ struct InboxView: View {
             .background(Color.yard.bg.ignoresSafeArea())
             .navigationTitle("Inbox")
             .navigationBarTitleDisplayMode(.large)
+            .yardTopChrome()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     if session.isSignedIn { filterMenu }
@@ -258,6 +259,7 @@ struct InboxView: View {
                     }
                 }
             }
+            .yardScrollEdgeProbe()
             .padding(.top, Spacing.xxxl)
             .frame(maxWidth: .infinity)
         }
@@ -465,7 +467,7 @@ struct InboxConversationRow: View {
             if c.isSupport {
                 InboxSupportMark(size: 52)
             } else {
-                BrandAvatar(name: c.brand.name, size: 52, verified: c.brand.verified)
+                BrandAvatar(name: c.brand.name, logoURL: c.brand.logoURL, size: 52, verified: c.brand.verified)
             }
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
@@ -534,6 +536,7 @@ struct InboxListSkeleton: View {
                     }
                 }
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
             .padding(.top, Spacing.l)
         }

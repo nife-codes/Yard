@@ -124,6 +124,7 @@ struct OrderConfirmationView: View {
             .yardScreenBackground()
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            .yardTopChrome()
             .navigationBarBackButtonHidden(true)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -198,6 +199,7 @@ struct OrderConfirmationView: View {
                     .foregroundStyle(Color.yard.ink3)
                     .multilineTextAlignment(.center)
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
             .padding(.bottom, Spacing.xxxl)
         }
@@ -294,6 +296,9 @@ struct OrderConfirmationView: View {
             .init(label: "Items", value: "\(model.itemCount)"),
             .init(label: outcome == .confirmed ? "Total charged" : "Total", value: Formatters.price(minor: checkout.totalMinor, currency: checkout.currency)),
         ]
+        // Yard's service fee and VAT inside the total, when the checkout carries them.
+        if checkout.serviceFeeMinor > 0 { items.append(.init(label: "Service fee", value: Formatters.price(minor: checkout.serviceFeeMinor, currency: checkout.currency))) }
+        if checkout.vatMinor > 0 { items.append(.init(label: Charges.vatLabel(checkout.vatRateBps), value: Formatters.price(minor: checkout.vatMinor, currency: checkout.currency))) }
         if let deliveryTo { items.append(.init(label: "Delivery to", value: deliveryTo)) }
         if let method = checkout.payment?.methodLabel, outcome == .confirmed { items.append(.init(label: "Payment", value: method)) }
 
@@ -347,7 +352,7 @@ struct OrderConfirmationView: View {
             router.push(.order(id: order.id))
         } label: {
             HStack(alignment: .center, spacing: Spacing.m) {
-                BrandAvatar(name: order.brand.name, size: 40)
+                BrandAvatar(name: order.brand.name, logoURL: order.brand.logoURL, size: 40)
                 VStack(alignment: .leading, spacing: Spacing.xxs) {
                     Text(order.brand.name)
                         .font(.yardHeadline)
@@ -433,6 +438,7 @@ private struct OrderConfirmationSkeleton: View {
                 Skeleton(cornerRadius: Radius.card).frame(height: 320).padding(.top, Spacing.l)
                 Skeleton(shape: .capsule).frame(height: 52)
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
         }
         .scrollDisabled(true)

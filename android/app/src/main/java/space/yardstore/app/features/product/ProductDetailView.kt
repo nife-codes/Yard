@@ -145,6 +145,8 @@ import space.yardstore.app.designsystem.components.yardScreenBackground
 import space.yardstore.app.designsystem.monospacedDigits
 import space.yardstore.app.designsystem.yard
 import java.time.Instant
+import androidx.compose.foundation.lazy.rememberLazyListState
+import space.yardstore.app.designsystem.components.YardScrollEdgeReporter
 
 /**
  * Product detail (`Route.Product(slug)`), mirroring ios/Yard/Features/Product/ProductDetailView.swift
@@ -438,8 +440,11 @@ private fun ProductDetailList(
     onMessageBrand: (BrandSummary) -> Unit,
 ) {
     val router = LocalRouter.current
+    val listState = rememberLazyListState()
+    YardScrollEdgeReporter(listState)
     LazyColumn(
         Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(top = Spacing.s, bottom = Spacing.xxl),
         verticalArrangement = Arrangement.spacedBy(Spacing.xl),
     ) {
@@ -569,7 +574,7 @@ private fun ProductBrandRow(brand: BrandSummary, onToggleFollow: (BrandSummary) 
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Spacing.m),
         ) {
-            BrandAvatar(brand.name, size = 44.dp, verified = brand.verified)
+            BrandAvatar(brand.name, logoUrl = brand.logoUrl, size = 44.dp, verified = brand.verified)
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                     Text(
@@ -827,7 +832,7 @@ private fun ProductDeliveryCard(product: Product, model: ProductDetailModel, onM
             }
 
             val e = model.estimate
-            if (e != null && !e.unavailable) {
+            if (e != null && !e.unavailable && model.outsideDeliveryLine == null) {
                 Text("Estimates, not guarantees. They skip weekends and public holidays.", style = YardFonts.caption, color = Color.yard.ink3)
             }
         }
@@ -839,7 +844,10 @@ private fun ColumnScope.ProductDeliveryEstimateRows(product: Product, model: Pro
     val cart = LocalCartStore.current
     val country = ProductDetailModel.countryName(model.estimateCountry)
     val e = model.estimate
+    val outside = model.outsideDeliveryLine
     when {
+        // Outside Yard's delivery area: information, not "Doesn't ship to United States".
+        outside != null && !model.estimateLoading -> ProductDetailRow(Icons.Outlined.LocalShipping, outside)
         model.estimateLoading && e == null -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.m)) {
             Icon(Icons.Outlined.LocalShipping, contentDescription = null, tint = Color.yard.ink3, modifier = Modifier.size(18.dp))
             Skeleton(Modifier.size(width = 200.dp, height = 14.dp), cornerRadius = 6.dp)

@@ -8,6 +8,7 @@ struct SearchResultsView: View {
     @Environment(CartStore.self) private var cart
 
     @State private var model: SearchResultsModel
+    @State private var showsPrice: Bool = false
 
     init(query: String) {
         _model = State(initialValue: SearchResultsModel(query: query))
@@ -29,11 +30,13 @@ struct SearchResultsView: View {
                 content
                     .yardCrossfade(model.phase)
             }
+            .yardScrollEdgeProbe()
             .padding(.bottom, Spacing.xxl)
         }
         .background(Color.yard.bg.ignoresSafeArea())
         .navigationTitle(model.query)
         .navigationBarTitleDisplayMode(.inline)
+        .yardTopChrome()
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 sortMenu
@@ -47,6 +50,11 @@ struct SearchResultsView: View {
         }
         .onAppear {
             SearchRecents.record(model.query)
+        }
+        .sheet(isPresented: $showsPrice) {
+            PriceSheet(value: model.price, currency: cart.currency) { value in
+                model.price = value
+            }
         }
     }
 
@@ -91,7 +99,7 @@ struct SearchResultsView: View {
                     ForEach(model.brands) { brand in
                         NavigationLink(value: Route.brand(handle: brand.handle)) {
                             HStack(spacing: Spacing.s) {
-                                BrandAvatar(name: brand.name, size: 32)
+                                BrandAvatar(name: brand.name, logoURL: brand.logoURL, size: 32)
                                 VStack(alignment: .leading, spacing: 0) {
                                     Text(brand.name)
                                         .font(.yardCallout.weight(.semibold))
@@ -130,6 +138,9 @@ struct SearchResultsView: View {
                 count: model.inStockCount
             ) {
                 model.inStockOnly.toggle()
+            }
+            Chip(PriceFilter.chipLabel(model.price, currency: cart.currency), isSelected: model.price != nil) {
+                showsPrice = true
             }
             Chip("All", isSelected: model.category == nil) {
                 model.category = nil

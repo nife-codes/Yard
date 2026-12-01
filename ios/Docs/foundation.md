@@ -154,7 +154,7 @@ try await APIClient.shared.send(.delete, "/api/cart/lines/\(id)")      // ignore
   `makeRequest(...)` (for multipart uploads: build, then modify the body/content type and use `APIClient.shared.session`).
   You cannot call the generic methods without a result type — use `send` when you don't need the body.
 - Bodies: any `Encodable`. Use a struct for mixed-type bodies (`["a": "b"]` works only for all-String dictionaries).
-- Headers added for you: `X-Yard-Client: 1` always; `Origin` + `Content-Type: application/json` on non-GET. Cookies via `HTTPCookieStorage.shared`. 30 s timeout.
+- Headers added for you: `X-Yard-Client: 2` always (`APIClient.clientVersion`; "1" = legacy apps, which get no service fee/VAT); `Origin` + `Content-Type: application/json` on non-GET. Cookies via `HTTPCookieStorage.shared`. 30 s timeout.
 - Empty/204 bodies decode as `{}` → use `EmptyResponse` or an all-optional struct.
 - `APIError` (`status`, `code`, `message`, `fields: [String: String]`; `isUnauthorized`, `isNotFound`,
   `isConflict`, `isRateLimited`, `isCancelled`; `APIError.message(for: error)`). Show `message` as-is; map `fields` onto form fields.
@@ -220,6 +220,7 @@ Components (init signatures):
 - `BrandAvatar(name: String, logoURL: URL? = nil, size: CGFloat = 40, verified: Bool = false)` (monogram fallback)
 - `PriceText(minor:currency:compareAtMinor:font:color:)`, `PriceText(money:…)`, `PriceText(product:font:color:)`
 - `SectionHeader(_ title: String, subtitle: String? = nil, display: Bool = false, actionTitle: String? = nil, action: (() -> Void)? = nil)` (has gutter padding)
+- **Top chrome** (`Components/TopChrome.swift`): every screen with a visible nav bar adds `.yardTopChrome()` right after `.navigationBarTitleDisplayMode`. The bar is then a solid `Color.yard.bg` surface (never the system's translucent material or the iOS 26 scroll-edge blur) and content disappears under it cleanly. Put `.yardScrollEdgeProbe()` on the outer container of the ScrollView's content so a hairline + short fade appear at the bar's bottom edge only once content scrolls under it. A strip pinned under the bar (pinned section header, top `safeAreaInset`) uses `.yardPinnedSubheader()` instead of its own background/divider: same surface, no seam, and it carries the edge while pinned. Don't use `.toolbarBackground` yourself.
 - `GlassIconButton(systemImage: String, accessibilityLabel: String, size: 40, tint: Color? = nil, action:)` (× and … over photos)
 - `SegmentedPill(selection: Binding<Value>, options: [Value]) { title(for: $0) }`
 - `EmptyState(title:message:systemImage:actionTitle:action:)`, `EmptyState.error(error) { await reload() }`, `EmptyState.error(message:retry:)`, `EmptyState.signedOut(title:message:signIn:)`

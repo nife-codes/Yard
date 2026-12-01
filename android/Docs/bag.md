@@ -23,7 +23,29 @@ error; shipping total across brands; tablet column widths).
 ## Endpoints
 
 Same as iOS: `GET /api/cart?currency=&to=&city=` (CartStore + `BagQuoteLoader`), `PATCH`/`DELETE /api/cart/lines/{variantId}`
-(CartStore), `GET /api/checkout/options`, `POST /api/checkout`, `GET /api/checkout/{id}`, `POST /api/checkout/{id}/verify`.
+(CartStore), `GET /api/checkout/options` (incl. `charges` and `deliveryCountries`, `["NG"]` when absent), `POST /api/shipping/quote` (courier brands, with the
+address), `POST /api/checkout` (`shipping[]` = `{ brandId, service, option? }`), `GET /api/checkout/{id}`,
+`POST /api/checkout/{id}/verify`.
+
+## Charges and courier delivery (as iOS, see `ios/Docs/bag.md`)
+
+- `core/models/Charges.kt` ports `src/lib/charges.ts` (tests: `app/src/test/.../core/ChargesTest.kt`, mirroring
+  `src/lib/charges.test.ts`): 2% service fee clamped ₦100–₦2,500, VAT 7.5% on items + fee only for NG + NGN,
+  delivery outside the VAT base. Config from `GET /api/checkout/options` `charges` (defaults when absent).
+- Bag: Summary card (Subtotal, Shipping, Service fee, VAT (7.5%)) on phones, the same rows in the tablet panel;
+  "Before delivery" total (items + fee + VAT) until every brand is priced; courier brands read
+  "Courier, priced at checkout" / "At checkout".
+- Checkout: `CheckoutModel.loadCourierQuotes()` asks `POST /api/shipping/quote` with the address once contact +
+  address pass the rules (debounced 600 ms, refreshed every 20 min); Yard's courier picks replace the
+  brand's own rates: at most **Standard** and **Express** (title = `label`; arrival estimate + the courier's ETA;
+  price; "via {courier}" small with its 16 dp logo, left out if it fails to load — `CourierVia`), store pickup
+  stays; Pay sends `{ brandId, service, option: key }` and a 409 "A delivery option changed. Choose again." shows
+  the message and re-quotes, a stale key falling back so the shopper chooses again; no price → pickup with the reason + Retry, or blocked with the reason +
+  Retry; request failure → Retry. `expectedTotalMinor` = items + shipping + fee + VAT. Order detail and the
+  confirmation ticket show Service fee / VAT lines. Every request sends `X-Yard-Client: 2` (`APIClient.CLIENT_VERSION`).
+- Tests: `CheckoutModelTest` courier cases (waiting for address, the request body, courier options and keys sent at
+  Pay, address change, no price → pickup, blocked, request failure → retry, no courier brand never asks, delivery
+  option changed → re-quote), `CourierOptionMappingTest` (titles, via line, ETA fallback, the placed choice).
 
 ## Differences from iOS
 
@@ -63,3 +85,11 @@ Same as iOS: `GET /api/cart?currency=&to=&city=` (CartStore + `BagQuoteLoader`),
 - Checkout stages are numbered (1 Contact, 2 Delivery address, 3 Shipping, 4 Payment); a stage's number turns into
   an acid check when its fields pass the form's own rules (`localErrors`) or, for shipping, when every brand has a
   priced option (`shippingMinor`). Reduced-motion aware.
+
+## Delivery area (Nigeria only for now)
+
+`DeliveryArea.kt` ports the website's `src/lib/delivery-area.ts`. Outside `deliveryCountries` the bag
+and product page show "Delivers within Nigeria only for now" (shipping "At checkout", never "Doesn't ship
+to …" or "Remove its pieces"); checkout offers only the area's countries — one country is a fixed
+"Nigeria" with "Yard delivers within Nigeria only for now." under it. A brand's own gap inside the area
+keeps "Lagos Uniform doesn't ship to Nigeria. Remove its pieces to continue."

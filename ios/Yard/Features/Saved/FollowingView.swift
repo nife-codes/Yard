@@ -163,6 +163,7 @@ struct FollowingView: View {
         .yardScreenBackground()
         .navigationTitle("Following")
         .navigationBarTitleDisplayMode(.inline)
+        .yardTopChrome()
         .task(id: session.shopper?.id) {
             guard session.isSignedIn else { return }
             await model.load(follows: follows)
@@ -181,6 +182,7 @@ struct FollowingView: View {
                     MasonrySkeleton(count: 4)
                         .padding(.horizontal, Spacing.gridGap)
                 }
+                .yardScrollEdgeProbe()
                 .padding(.top, Spacing.l)
             }
             .scrollDisabled(true)
@@ -226,6 +228,7 @@ struct FollowingView: View {
                 }
                 suggestionsSection
             }
+            .yardScrollEdgeProbe()
             .padding(.top, Spacing.l)
             .padding(.bottom, Spacing.xxl)
         }
@@ -254,7 +257,7 @@ struct FollowingView: View {
         return VStack(spacing: Spacing.s) {
             NavigationLink(value: Route.brand(handle: brand.handle)) {
                 VStack(spacing: Spacing.xs) {
-                    BrandAvatar(name: brand.name, size: 64, verified: brand.verified)
+                    BrandAvatar(name: brand.name, logoURL: brand.logoURL, size: 64, verified: brand.verified)
                         .opacity(isFollowing ? 1 : 0.5)
                     Text(brand.name)
                         .font(.yardCaptionEmphasis)

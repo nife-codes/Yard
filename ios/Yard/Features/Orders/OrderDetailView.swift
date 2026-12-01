@@ -91,6 +91,7 @@ struct OrderDetailView: View {
             .yardScreenBackground()
             .navigationTitle("Your order")
             .navigationBarTitleDisplayMode(.inline)
+            .yardTopChrome()
             .task(id: "\(id)|\(session.isSignedIn)") {
                 guard !isPreview, session.isSignedIn else { return }
                 await reload()
@@ -175,6 +176,7 @@ struct OrderDetailView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, Spacing.l)
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
             .padding(.top, Spacing.s)
             .padding(.bottom, Spacing.xxxl)
@@ -258,6 +260,10 @@ struct OrderDetailView: View {
                 .padding(Spacing.m)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.yard.surface2, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+            }
+
+            if let distance = order.distanceNotice {
+                OrderDistanceNotice(tracking: distance)
             }
 
             if !events.isEmpty {
@@ -360,6 +366,12 @@ struct OrderDetailView: View {
                 VStack(spacing: Spacing.s) {
                     summaryRow("Subtotal", Formatters.price(minor: order.summary.subtotalMinor, currency: currency))
                     summaryRow("Shipping", order.summary.shippingMinor > 0 ? Formatters.price(minor: order.summary.shippingMinor, currency: currency) : "Free")
+                    if order.summary.serviceFeeMinor > 0 {
+                        summaryRow("Service fee", Formatters.price(minor: order.summary.serviceFeeMinor, currency: currency))
+                    }
+                    if order.summary.vatMinor > 0 {
+                        summaryRow(Charges.vatLabel(order.summary.vatRateBps), Formatters.price(minor: order.summary.vatMinor, currency: currency))
+                    }
                     if order.summary.refundedMinor > 0 {
                         summaryRow("Refunded", "−" + Formatters.price(minor: order.summary.refundedMinor, currency: currency))
                     }
@@ -678,6 +690,7 @@ struct OrderReturnSheet: View {
                         .font(.yardCaption)
                         .foregroundStyle(Color.yard.ink3)
                 }
+                .yardScrollEdgeProbe()
                 .padding(Spacing.gutter)
             }
         }
@@ -713,6 +726,39 @@ struct OrderReturnSheet: View {
 
 // MARK: - Skeleton
 
+/// "Your order is about 12 km away": the server's sentence, with the note that it's a straight
+/// line from the pickup point or the courier's last update, never a live position (website:
+/// order-delivery.tsx DistanceNotice). It refreshes with the order (load, pull to refresh).
+struct OrderDistanceNotice: View {
+    let tracking: OrderTrackingDistance
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Spacing.s) {
+            Image(systemName: "mappin.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.yard.violet)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tracking.message)
+                    .font(.yardCallout)
+                    .foregroundStyle(Color.yard.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let note = tracking.note {
+                    Text(note)
+                        .font(.yardCaption)
+                        .foregroundStyle(Color.yard.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(Spacing.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.yard.surface2, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 private struct OrderDetailSkeleton: View {
     var body: some View {
         ScrollView {
@@ -723,6 +769,7 @@ private struct OrderDetailSkeleton: View {
                 Skeleton(cornerRadius: Radius.card).frame(height: 230).padding(.top, Spacing.m)
                 Skeleton(cornerRadius: Radius.card).frame(height: 320)
             }
+            .yardScrollEdgeProbe()
             .padding(.horizontal, Spacing.gutter)
         }
         .scrollDisabled(true)

@@ -1,6 +1,12 @@
 package space.yardstore.app.features.shop
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import space.yardstore.app.core.stores.LocalCartStore
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -39,8 +45,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -75,6 +79,7 @@ import space.yardstore.app.designsystem.components.YardButton
 import space.yardstore.app.designsystem.components.YardButtonSize
 import space.yardstore.app.designsystem.components.YardButtonStyle
 import space.yardstore.app.designsystem.components.YardTopBar
+import space.yardstore.app.designsystem.components.yardChromeEdge
 import space.yardstore.app.designsystem.components.pressableClick
 import space.yardstore.app.designsystem.monospacedDigits
 import space.yardstore.app.designsystem.yard
@@ -96,7 +101,10 @@ fun ShopView(category: String?) {
 @Composable
 internal fun ShopScreen(model: ShopListingModel) {
     val router = LocalRouter.current
+    val cart = LocalCartStore.current
     LaunchedEffect(model) { model.start() }
+    var showsPrice by rememberSaveable { mutableStateOf(false) }
+    val openPrice = { showsPrice = true }
 
     val gridState = rememberLazyStaggeredGridState()
     // The filter bar is grid item 1 (after the header): once it reaches the top it pins.
@@ -105,7 +113,8 @@ internal fun ShopScreen(model: ShopListingModel) {
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + Spacing.xxl
 
     Column(Modifier.fillMaxSize().yardScreenBackground()) {
-        YardTopBar(model.categoryName ?: "Shop")
+        // One surface: the bar's edge shows while content is under it, then moves to the pinned strip.
+        YardTopBar(model.categoryName ?: "Shop", scrolledUnder = gridState.canScrollBackward && !pinned)
         ShopRefreshBox(
             isRefreshing = model.isPullRefreshing,
             onRefresh = { model.refresh() },
@@ -120,7 +129,7 @@ internal fun ShopScreen(model: ShopListingModel) {
                     fullLine("shop-header") {
                         ShopHeader(model, Modifier.padding(bottom = Spacing.l))
                     }
-                    fullLine("shop-filters") { ShopFilterBar(model) }
+                    fullLine("shop-filters") { ShopFilterBar(model, onPrice = openPrice, currency = cart.currency) }
                     shopResultsState(model)
                 },
                 footer = {
@@ -138,9 +147,17 @@ internal fun ShopScreen(model: ShopListingModel) {
                 )
             }
             if (pinned) {
-                ShopFilterBar(model, Modifier.align(Alignment.TopCenter))
+                ShopFilterBar(model, Modifier.align(Alignment.TopCenter), pinned = true, onPrice = openPrice, currency = cart.currency)
             }
         }
+    }
+    if (showsPrice) {
+        PriceSheet(
+            value = model.price,
+            currency = cart.currency,
+            onDismiss = { showsPrice = false },
+            onApply = { model.setPrice(it) },
+        )
     }
 }
 
@@ -303,21 +320,24 @@ private fun ShopEmptyState(model: ShopListingModel, modifier: Modifier = Modifie
 // MARK: - Sticky filter bar
 
 /**
- * Pinned under the top bar: category chips (whole shop), subcategory chips,
+ * Pinned under the top bar (same surface; `yardChromeEdge` while pinned): category chips (whole shop), subcategory chips,
  * then the piece count, the "In stock" toggle and the sort menu.
  */
 @Composable
-internal fun ShopFilterBar(model: ShopListingModel, modifier: Modifier = Modifier) {
+internal fun ShopFilterBar(
+    model: ShopListingModel,
+    modifier: Modifier = Modifier,
+    pinned: Boolean = false,
+    onPrice: () -> Unit = {},
+    currency: String = "NGN",
+) {
     val haptics = LocalHapticFeedback.current
-    val line = Color.yard.line
     Column(
         modifier
             .fillMaxWidth()
+            // Same surface as the top bar; carries the chrome's hairline + fade while pinned.
+            .yardChromeEdge(visible = pinned)
             .background(Color.yard.bg)
-            .drawBehind {
-                val stroke = 1.dp.toPx()
-                drawLine(line, Offset(0f, size.height - stroke / 2), Offset(size.width, size.height - stroke / 2), stroke)
-            }
             .padding(vertical = Spacing.s)
             .animateContentSize(Motion.snappy()),
         verticalArrangement = Arrangement.spacedBy(Spacing.s),
@@ -341,9 +361,9 @@ internal fun ShopFilterBar(model: ShopListingModel, modifier: Modifier = Modifie
             }
         }
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = Spacing.gutter),
+            Modifier.fillMaxWidth().padding(start = Spacing.gutter),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             if (model.isLoaded) {
                 Text(
@@ -351,22 +371,33 @@ internal fun ShopFilterBar(model: ShopListingModel, modifier: Modifier = Modifie
                     style = YardFonts.callout.copy(fontWeight = FontWeight.SemiBold).monospacedDigits(),
                     color = Color.yard.ink,
                     maxLines = 1,
-                    modifier = Modifier.weight(1f),
                 )
             } else {
-                Text("Loading…", style = YardFonts.callout, color = Color.yard.ink3, maxLines = 1, modifier = Modifier.weight(1f))
+                Text("Loading…", style = YardFonts.callout, color = Color.yard.ink3, maxLines = 1)
             }
-            Chip("In stock", icon = if (model.inStock) Icons.Filled.Check else null, isSelected = model.inStock) {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                model.setInStock(!model.inStock)
+            // The controls keep their size and scroll sideways when a long price label doesn't fit.
+            Row(
+                Modifier
+                    .padding(start = Spacing.s)
+                    .weight(1f, fill = false)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(end = Spacing.gutter),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+            ) {
+                Chip("In stock", icon = if (model.inStock) Icons.Filled.Check else null, isSelected = model.inStock) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    model.setInStock(!model.inStock)
+                }
+                Chip(PriceFilter.chipLabel(model.price, currency), isSelected = model.price != null, onClick = onPrice)
+                ShopSortMenu(
+                    selection = model.sort,
+                    options = ShopSort.entries,
+                    title = { it.title },
+                    accessibilityPrefix = "Sort",
+                    onSelect = { model.setSort(it) },
+                )
             }
-            ShopSortMenu(
-                selection = model.sort,
-                options = ShopSort.entries,
-                title = { it.title },
-                accessibilityPrefix = "Sort",
-                onSelect = { model.setSort(it) },
-            )
         }
     }
 }

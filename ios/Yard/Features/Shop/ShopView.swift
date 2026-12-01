@@ -10,7 +10,9 @@ struct ShopView: View {
     let category: String?
 
     @State private var model: ShopListingModel
+    @State private var showsPrice: Bool = false
     @Environment(Router.self) private var router
+    @Environment(CartStore.self) private var cart
 
     init(category: String?) {
         self.category = category
@@ -33,17 +35,24 @@ struct ShopView: View {
                         .yardCrossfade(model.phase.crossfadeKey)
                         .padding(.top, Spacing.m)
                 } header: {
-                    ShopFilterBar(model: model)
+                    ShopFilterBar(model: model, currency: cart.currency) { showsPrice = true }
                 }
             }
             .padding(.bottom, Spacing.xxl)
+            .yardScrollEdgeProbe()
         }
         .scrollIndicators(.hidden)
         .yardScreenBackground()
         .navigationTitle(model.categoryName ?? "Shop")
         .navigationBarTitleDisplayMode(.inline)
+        .yardTopChrome()
         .task { await model.start() }
         .refreshable { await model.refresh() }
+        .sheet(isPresented: $showsPrice) {
+            PriceSheet(value: model.price, currency: cart.currency) { value in
+                Task { @MainActor in await model.setPrice(value) }
+            }
+        }
     }
 
     // MARK: Header
@@ -221,11 +230,14 @@ struct ShopView: View {
 
 // MARK: - Sticky filter bar
 
-/// Pinned under the navigation bar: category chips (whole shop), subcategory chips,
+/// Pinned under the navigation bar (same surface as the bar, `.yardPinnedSubheader()`): category chips (whole shop), subcategory chips,
 /// then the piece count, the "In stock" toggle and the sort menu.
 @MainActor
 struct ShopFilterBar: View {
     let model: ShopListingModel
+    /// The shopper's currency: the Price chip's label is in it.
+    var currency: String = "NGN"
+    var onPrice: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
@@ -255,24 +267,36 @@ struct ShopFilterBar: View {
             }
             HStack(spacing: Spacing.s) {
                 countLabel
+                    .fixedSize()
                 Spacer(minLength: Spacing.s)
-                Chip("In stock", systemImage: model.inStock ? "checkmark" : nil, isSelected: model.inStock) {
-                    let next = !model.inStock
-                    Task { @MainActor in await model.setInStock(next) }
+                // The controls keep their size and scroll sideways when a long price label doesn't fit.
+                ViewThatFits(in: .horizontal) {
+                    controls
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        controls
+                    }
                 }
-                sortMenu
             }
             .padding(.horizontal, Spacing.gutter)
         }
         .padding(.vertical, Spacing.s)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.yard.bg)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.yard.line).frame(height: 1)
-        }
+        .yardPinnedSubheader()
         .animation(Motion.snappy, value: model.subcategories)
         .sensoryFeedback(.selection, trigger: model.sort)
         .sensoryFeedback(.selection, trigger: model.inStock)
+        .sensoryFeedback(.selection, trigger: model.price)
+    }
+
+    private var controls: some View {
+        HStack(spacing: Spacing.s) {
+            Chip("In stock", systemImage: model.inStock ? "checkmark" : nil, isSelected: model.inStock) {
+                let next = !model.inStock
+                Task { @MainActor in await model.setInStock(next) }
+            }
+            Chip(PriceFilter.chipLabel(model.price, currency: currency), isSelected: model.price != nil, action: onPrice)
+            sortMenu
+        }
     }
 
     @ViewBuilder

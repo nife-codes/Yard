@@ -5,7 +5,11 @@
 - **BagView()** (tab root Bag, `.bag`): lines grouped by brand (each brand ships its own parcel),
   per row photo, title, variant, line price, `QuantityStepper` (0 removes), swipe to remove; per-brand
   subtotal, shipping price and "Est. arrival" from the server quote; delivery-country menu; cart
-  `issues` notice; bottom bar with Subtotal/Total and the Checkout pill (signed out → Sign in sheet).
+  `issues` notice; a Summary section (Subtotal, Shipping, Service fee, VAT (7.5%) + the VAT note);
+  bottom bar with the Total (or "Before delivery" = items + fee + VAT while a brand's delivery isn't
+  priced) and the Checkout pill (signed out → Sign in sheet). A brand that ships by courier
+  (`courierPending` on its cart quote) reads "Courier, priced at checkout" / "At checkout", and
+  Shipping in the summary reads "At checkout".
   Empty state "Your bag is empty" → "Discover brands" (`.brandsDirectory`). Skeleton while loading,
   `EmptyState.error` on failure, pull to refresh.
 - **CheckoutView()** (`.checkout`): one scrolling page: Contact (name, phone with per-country
@@ -13,7 +17,15 @@
   postcode — rules ported from `src/components/market/checkout/rules.ts`), Shipping per brand
   (options from the quote, with price and arrival; "doesn't ship here" → remove that brand's pieces),
   Payment method (card / bank transfer / USSD / mobile money, by country + charge currency + provider),
-  Order summary (rows + Subtotal / Shipping / Total) and a bottom **Pay** pill. Signed out → sign-in
+  Order summary (rows + Subtotal / Shipping / Service fee / VAT / Total) and a bottom **Pay** pill.
+  Courier brands: "ships by courier, priced once your address is in" until contact + address pass
+  the local rules; then POST /api/shipping/quote with the address (debounced, refreshed every 20 min)
+  and Yard's courier picks replace the brand's own rates: at most **Standard** and **Express**
+  (title = the option's `label`; arrival estimate + the courier's ETA; price incl. Yard's handling
+  charge; "via GIG Logistics" small with the courier's 16 pt logo, left out if it fails to load),
+  store pickup stays. Pay sends the option's `key` (it decides); 409 "A delivery option changed.
+  Choose again." → the message, a re-quote, and a stale choice falls back so the shopper picks again. No courier price → store pickup chosen with the server's
+  reason + Retry, or the brand is blocked with the reason + Retry; a failed request → Retry. Signed out → sign-in
   gate + Sign in sheet. Payments off → the server's "Payments open soon…" notice, Pay disabled.
   Stub mode → notice; the checkout goes straight to the confirmation (nothing charged).
 - Payment: the provider's hosted page (`payment.authorizationUrl`, Paystack or Bachs) opens in
@@ -27,9 +39,24 @@
 - `GET /api/cart?currency=&to=&city=` (via `CartStore` for lines; again via `BagQuoteLoader` for the
   per-brand quote with estimates — the shared `ShippingOption` has no `estimate`)
 - `PATCH /api/cart/lines/{variantId}`, `DELETE /api/cart/lines/{variantId}` (through `CartStore`)
-- `GET /api/checkout/options` (mode, provider, charge currencies)
-- `POST /api/checkout` (idempotencyKey, currency, shipTo, shipping[], expectedTotalMinor, paymentMethod)
+- `GET /api/checkout/options` (mode, provider, charge currencies, `charges`: VAT + service fee config,
+  `deliveryCountries`: where Yard delivers, `["NG"]` when absent — see DeliveryArea.swift)
+- `POST /api/shipping/quote` (to, city, currency, groups[] of the courier brands, `address` = the
+  same name/phone/line1/city/postcode Pay sends as `shipTo`, so the courier price held is the one charged)
+- `POST /api/checkout` (idempotencyKey, currency, shipTo, shipping[] = { brandId, service, option? }
+  with `option` = the courier option key "c:{courier}:{service}", expectedTotalMinor = items +
+  shipping + service fee + VAT, paymentMethod)
 - `GET /api/checkout/{id}`, `POST /api/checkout/{id}/verify`
+
+## Charges (VAT 7.5% + buyer service fee)
+
+`Core/Models/Charges.swift` is a port of the website's `src/lib/charges.ts` (tests:
+`YardTests/ChargesTests.swift`, mirroring `src/lib/charges.test.ts`): fee = 2% of the items,
+clamped ₦100–₦2,500 (bounds converted with the static FX for other currencies); VAT = 7.5% of
+items + fee, only for delivery in NG charged in NGN; delivery is never in the VAT base. Config
+from `GET /api/checkout/options` `charges` (defaults when absent). Every request sends
+`X-Yard-Client: 2` (`APIClient.clientVersion`): the server gives legacy "1" apps no fee/VAT.
+Order detail and the confirmation ticket show "Service fee" and "VAT (7.5%)" when the DTOs carry them.
 
 ## Files
 
@@ -47,3 +74,11 @@ postcode rules, charge currency, payment methods, arrival formatting, persisted 
 - No "Saved for later" strip under the bag (website has one) and no landmark field (not sent to the server).
 - Paystack's callback is an https page, so `ASWebAuthenticationSession` can't auto-close on iOS 17.0;
   SFSafariViewController + polling is used instead.
+
+## Delivery area (Nigeria only for now)
+
+`DeliveryArea.swift` ports the website's `src/lib/delivery-area.ts`. Outside `deliveryCountries` the bag
+and product page show "Delivers within Nigeria only for now" (shipping "At checkout", never "Doesn't ship
+to …" or "Remove its pieces"); checkout offers only the area's countries — one country is a fixed
+"Nigeria" with "Yard delivers within Nigeria only for now." under it. A brand's own gap inside the area
+keeps "Lagos Uniform doesn't ship to Nigeria. Remove its pieces to continue."

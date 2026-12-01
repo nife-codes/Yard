@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.AttachMoney
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LocalShipping
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.ShoppingBag
 import androidx.compose.material.icons.outlined.UnfoldMore
@@ -86,6 +87,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import space.yardstore.app.app.LocalRouter
 import space.yardstore.app.app.Route
+import space.yardstore.app.core.models.Charges
 import space.yardstore.app.core.models.Cart
 import space.yardstore.app.core.models.CartGroup
 import space.yardstore.app.core.models.CartLine
@@ -163,6 +165,17 @@ fun CheckoutView(model: CheckoutModel) {
     LaunchedEffect(quoteKey) {
         delay(400)
         model.loadQuotes()
+    }
+
+    // Live courier prices once the address is complete (debounced like the city), and again every
+    // 20 minutes: the server holds a quote for 30.
+    val courierKey = model.courierKey.orEmpty()
+    LaunchedEffect(courierKey) {
+        delay(600)
+        while (true) {
+            model.loadCourierQuotes()
+            delay(20 * 60 * 1000L)
+        }
     }
 
     DisposableEffect(Unit) { onDispose { model.cancelPolling() } }
@@ -346,7 +359,7 @@ private fun ColumnScope.CheckoutFormSections(
     if (includeSummary) CheckoutSummarySection(model, cart)
 
     Text(
-        "Delivery dates are estimates, not guarantees. They skip weekends and public holidays. Taxes aren't calculated in this build; import duties, if any, are collected by the courier on delivery.",
+        "Delivery dates are estimates, not guarantees. They skip weekends and public holidays. Import duties, if any, are collected by the courier on delivery.",
         style = YardFonts.caption,
         color = Color.yard.ink3,
     )
@@ -385,26 +398,40 @@ private fun CheckoutContactSection(model: CheckoutModel) {
     }
 }
 
+/** [locateState]: previews and screenshots show the location line in a fixed state. */
 @Composable
-private fun CheckoutAddressSection(model: CheckoutModel) {
+internal fun CheckoutAddressSection(model: CheckoutModel, locateState: LocateState? = null) {
     val rules = model.countryInfo
     val focus = LocalFocusManager.current
     val next = { focus.moveFocus(FocusDirection.Down); Unit }
     val errors = model.localErrors
+    val countryField = model.countryField
     CheckoutSection(
         title = "Delivery address",
-        subtitle = "Changing the country updates shipping prices and payment options.",
+        subtitle = null,
         step = 2,
         done = listOf("line1", "city", "region", "postcode").none { it in errors },
     ) {
-        CheckoutMenuField(
-            label = "Country",
-            value = rules.name,
-            error = null,
-            options = BagMarkets.countries.map { it.code to it.name },
-            selected = model.country,
-            onSelect = model::changeCountry,
-        )
+        val fixed = countryField.fixed
+        if (fixed != null) {
+            // One country in Yard's delivery area: a fixed value with the note under it, never a one-item menu.
+            CheckoutFixedField(label = "Country", value = BagMarkets.country(fixed).name, hint = countryField.note)
+        } else {
+            CheckoutMenuField(
+                label = "Country",
+                value = rules.name,
+                error = null,
+                options = countryField.options.map { it to BagMarkets.country(it).name },
+                selected = model.country,
+                onSelect = model::changeCountry,
+                hint = countryField.note,
+            )
+        }
+        if (locateState != null) {
+            UseMyLocationRow(locateState, onStart = {})
+        } else {
+            UseMyLocation(onFix = model::fillFromLocation, actor = "shopper")
+        }
         CheckoutTextField("Street address", model.line1, { model.line1 = it }, model.error("line1"), capitalization = KeyboardCapitalization.Words, onNext = next)
         CheckoutTextField("Apartment, suite or floor", model.line2, { model.line2 = it }, null, optional = true, capitalization = KeyboardCapitalization.Words, onNext = next)
         CheckoutTextField("City or town", model.city, { model.city = it }, model.error("city"), capitalization = KeyboardCapitalization.Words, onNext = next)
@@ -460,11 +487,14 @@ private fun CheckoutShippingSection(model: CheckoutModel, cart: Cart, onRemoveBr
                 CheckoutBrandShipping(
                     brandName = model.brandName(group),
                     lines = cart.lines(group),
-                    quote = model.quotes.quote(group.brandId),
-                    selected = model.option(group.brandId)?.service,
+                    quote = model.quote(group.brandId),
+                    selected = model.choices[group.brandId],
                     isLoading = model.quotes.isLoading,
                     countryName = model.countryInfo.name,
+                    gapMessage = model.brandGapMessage(model.brandName(group)),
+                    courier = model.courierState(group.brandId),
                     onSelect = { model.choose(group.brandId, it) },
+                    onRetry = { scope.launch { model.loadCourierQuotes() } },
                     onRemove = { onRemoveBrand(group) },
                 )
             }
@@ -510,11 +540,23 @@ private fun CheckoutSummarySection(model: CheckoutModel, cart: Cart) {
                 s == 0 -> Text("Free", style = YardFonts.bodyEmphasis, color = Color.yard.success)
                 s != null -> PriceText(minor = s, currency = cart.currency, style = YardFonts.bodyEmphasis)
                 model.quotes.isLoading -> Skeleton(Modifier.size(width = 56.dp, height = 14.dp), shape = SkeletonShape.Capsule)
+                model.shippingAfterAddress -> Text("After your address", style = YardFonts.callout, color = Color.yard.ink2)
                 else -> Text("—", style = YardFonts.bodyEmphasis, color = Color.yard.ink3)
             }
         }
+        model.charges?.let { charges ->
+            if (charges.serviceFeeMinor > 0) {
+                CheckoutSummaryRow("Service fee") { PriceText(minor = charges.serviceFeeMinor.toInt(), currency = cart.currency, style = YardFonts.bodyEmphasis) }
+            }
+            if (charges.vatRateBps > 0) {
+                CheckoutSummaryRow(Charges.vatLabel(charges.vatRateBps)) { PriceText(minor = charges.vatMinor.toInt(), currency = cart.currency, style = YardFonts.bodyEmphasis) }
+            }
+            Charges.vatNote(charges.vatRateBps > 0, model.chargesConfig.vatRateBps)?.let { note ->
+                Text(note, style = YardFonts.caption, color = Color.yard.ink3)
+            }
+        }
         YardDivider()
-        CheckoutSummaryRow("Total", emphasized = true) {
+        CheckoutSummaryRow(if (model.totalMinor == null) "Subtotal" else "Total", emphasized = true) {
             PriceText(minor = model.totalMinor ?: cart.subtotalMinor, currency = cart.currency, style = YardFonts.number(22.sp))
         }
     }
@@ -731,6 +773,7 @@ fun CheckoutMenuField(
     onSelect: (String) -> Unit,
     isPlaceholder: Boolean = false,
     optional: Boolean = false,
+    hint: String? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(Radius.small)
@@ -764,7 +807,28 @@ fun CheckoutMenuField(
                 onSelect(it)
             })
         }
-        CheckoutFieldMessage(error, null)
+        CheckoutFieldMessage(error, hint)
+    }
+}
+
+/** Label + a value that can't be changed here (the checkout's only delivery country), with a note. */
+@Composable
+fun CheckoutFixedField(label: String, value: String, hint: String?) {
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+        CheckoutFieldLabel(label, false)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(Radius.small))
+                .background(Color.yard.surface2)
+                .padding(horizontal = Spacing.m)
+                .semantics(mergeDescendants = true) { contentDescription = "$label, $value" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(value, style = YardFonts.body, color = Color.yard.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        CheckoutFieldMessage(null, hint)
     }
 }
 
@@ -795,6 +859,11 @@ fun CheckoutOptionRow(
     detail: String?,
     isSelected: Boolean,
     icon: ImageVector? = null,
+    /** A logo before the title. */
+    imageUrl: String? = null,
+    /** "via GIG Logistics" under the detail (Yard's courier pick), with the courier's small logo. */
+    via: String? = null,
+    viaImageUrl: String? = null,
     trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
@@ -822,15 +891,46 @@ fun CheckoutOptionRow(
             if (isSelected) Icon(Icons.Filled.Check, contentDescription = null, tint = Color.yard.onAcid, modifier = Modifier.size(14.dp))
         }
         if (icon != null) Icon(icon, contentDescription = null, tint = Color.yard.ink, modifier = Modifier.size(20.dp))
+        if (imageUrl != null) {
+            RemoteImage(url = imageUrl, maxPixelSize = 96, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(6.dp)))
+        }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = YardFonts.bodyEmphasis, color = Color.yard.ink)
             if (detail != null) Text(detail, style = YardFonts.caption, color = Color.yard.ink2)
+            if (via != null) CourierVia(via, viaImageUrl, Modifier.padding(top = 2.dp))
         }
         trailing?.invoke()
     }
 }
 
-/** One brand's delivery block in the checkout. */
+/**
+ * "via GIG Logistics" with the courier's small logo (website: delivery-bits.tsx CourierVia). A
+ * logo that doesn't load is simply left out.
+ */
+@Composable
+fun CourierVia(text: String, imageUrl: String?, modifier: Modifier = Modifier) {
+    val resolved = remember(imageUrl) { space.yardstore.app.core.Config.url(imageUrl) }
+    var broken by remember(resolved) { mutableStateOf(false) }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (resolved != null && !broken) {
+            coil3.compose.AsyncImage(
+                model = resolved,
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                onError = { broken = true },
+                modifier = Modifier.size(16.dp).clip(RoundedCornerShape(3.dp)).background(Color.White),
+            )
+        }
+        Text(text, style = YardFonts.caption, color = Color.yard.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/**
+ * One brand's delivery block in the checkout: its options from the quote (a brand that ships by
+ * courier: Yard's Standard / Express picks for the address, plus its store pickup), the "doesn't ship here"
+ * block, or the courier's state (waiting for the address, asking, failed with Retry).
+ * [selected] is the chosen option key (null: the default the quote picks).
+ */
 @Composable
 fun CheckoutBrandShipping(
     brandName: String,
@@ -841,6 +941,10 @@ fun CheckoutBrandShipping(
     countryName: String,
     onSelect: (String) -> Unit,
     onRemove: () -> Unit,
+    courier: BagCourierState = BagCourierState.NotCourier,
+    onRetry: () -> Unit = {},
+    /** "Lagos Uniform doesn't ship to Nigeria. Remove its pieces to continue." (CheckoutModel.brandGapMessage). */
+    gapMessage: String? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
@@ -865,6 +969,14 @@ fun CheckoutBrandShipping(
         }
 
         when {
+            courier == BagCourierState.WaitingForAddress ->
+                CheckoutCourierNote("$brandName ships by courier, priced once your address is in.", onRetry = null)
+            courier == BagCourierState.Loading -> Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                Text("Getting courier prices for your address…", style = YardFonts.caption, color = Color.yard.ink2)
+                Skeleton(Modifier.fillMaxWidth().height(60.dp), cornerRadius = Radius.small)
+            }
+            courier is BagCourierState.Failed ->
+                CheckoutCourierNote("Couldn't get courier prices for $brandName. ${courier.message}", onRetry = onRetry)
             quote != null -> {
                 val current = quote.option(selected)
                 if (quote.unavailable || current == null) {
@@ -872,18 +984,27 @@ fun CheckoutBrandShipping(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(Radius.small)).background(Color.yard.surface2).padding(Spacing.m),
                         verticalArrangement = Arrangement.spacedBy(Spacing.s),
                     ) {
-                        Text("$brandName doesn't ship to $countryName. Remove its pieces or change the delivery country.", style = YardFonts.callout, color = Color.yard.ink)
-                        val reason = quote.reason
-                        if (!reason.isNullOrEmpty()) Text(reason, style = YardFonts.caption, color = Color.yard.ink3)
+                        if (quote.shipsByCourier) {
+                            // Ships by courier: never a fixed price in place of the courier's.
+                            Text("$brandName ships by courier. ${quote.reason.orEmpty()}", style = YardFonts.callout, color = Color.yard.ink)
+                            YardButton("Retry", style = YardButtonStyle.Secondary, size = YardButtonSize.Small, fullWidth = false, onClick = onRetry)
+                        } else {
+                            Text(gapMessage ?: "$brandName doesn't ship to $countryName. Remove its pieces or change the delivery country.", style = YardFonts.callout, color = Color.yard.ink)
+                            val reason = quote.reason
+                            if (!reason.isNullOrEmpty()) Text(reason, style = YardFonts.caption, color = Color.yard.ink3)
+                        }
                         YardButton("Remove $brandName's pieces", style = YardButtonStyle.Secondary, size = YardButtonSize.Small, fullWidth = false, onClick = onRemove)
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
                         quote.options.filter { it.available }.forEach { option ->
+                            val arrival = option.arrivalText ?: "Estimated arrival unavailable"
                             CheckoutOptionRow(
-                                title = option.label,
-                                detail = option.arrivalText ?: "Estimated arrival unavailable",
-                                isSelected = option.service == current.service,
+                                title = option.title,
+                                detail = option.detailNote?.let { "$arrival\n$it" } ?: arrival,
+                                isSelected = option.optionKey == current.optionKey,
+                                via = option.viaText,
+                                viaImageUrl = option.courier?.image,
                                 trailing = {
                                     if (option.free) {
                                         Text("Free", style = YardFonts.bodyEmphasis, color = Color.yard.success)
@@ -891,7 +1012,16 @@ fun CheckoutBrandShipping(
                                         PriceText(minor = option.priceMinor, currency = option.currency, style = YardFonts.bodyEmphasis)
                                     }
                                 },
-                            ) { onSelect(option.service) }
+                            ) { onSelect(option.optionKey) }
+                        }
+                        val reason = quote.reason
+                        if (quote.shipsByCourier && !reason.isNullOrEmpty()) {
+                            // The courier couldn't price this address: store pickup only.
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+                                Icon(Icons.Outlined.LocalShipping, contentDescription = null, tint = Color.yard.ink2, modifier = Modifier.size(14.dp))
+                                Text("$reason Store pickup is still available.", style = YardFonts.caption, color = Color.yard.ink2, modifier = Modifier.weight(1f))
+                                YardButton("Retry", style = YardButtonStyle.Secondary, size = YardButtonSize.Small, fullWidth = false, onClick = onRetry)
+                            }
                         }
                     }
                 }
@@ -904,6 +1034,23 @@ fun CheckoutBrandShipping(
                 Skeleton(Modifier.fillMaxWidth().height(60.dp), cornerRadius = Radius.small)
             }
             else -> Text("Shipping for $brandName couldn't be calculated.", style = YardFonts.callout, color = Color.yard.ink2)
+        }
+    }
+}
+
+/** A courier state note on `surface2`, with Retry when [onRetry] is given. */
+@Composable
+private fun CheckoutCourierNote(text: String, onRetry: (() -> Unit)?) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(Radius.small)).background(Color.yard.surface2).padding(Spacing.m),
+        verticalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+            Icon(Icons.Outlined.LocalShipping, contentDescription = null, tint = Color.yard.ink2, modifier = Modifier.size(16.dp))
+            Text(text, style = YardFonts.callout, color = Color.yard.ink, modifier = Modifier.weight(1f))
+        }
+        if (onRetry != null) {
+            YardButton("Retry", style = YardButtonStyle.Secondary, size = YardButtonSize.Small, fullWidth = false, onClick = onRetry)
         }
     }
 }

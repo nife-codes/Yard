@@ -12,20 +12,26 @@ struct OrderBrandRef: Decodable, Hashable, Sendable {
     let id: String
     let name: String
     let handle: String
+    /// `logoSrc`: the brand's public logo (`/api/media/<id>`), or nil (null/absent) for its initials.
+    let logoSrc: String?
 
-    init(id: String, name: String, handle: String) {
+    var logoURL: URL? { Config.url(for: logoSrc) }
+
+    init(id: String, name: String, handle: String, logoSrc: String? = nil) {
         self.id = id
         self.name = name
         self.handle = handle
+        self.logoSrc = logoSrc
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, handle }
+    enum CodingKeys: String, CodingKey { case id, name, handle, logoSrc }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(.id, "")
         name = c.lenient(.name, "The brand")
         handle = c.lenient(.handle, "")
+        logoSrc = c.lenientOptional(.logoSrc)
     }
 }
 
@@ -122,6 +128,12 @@ struct OrderSummary: Decodable, Identifiable, Hashable, Sendable {
     let currency: String
     let subtotalMinor: Int
     let shippingMinor: Int
+    /// The shopper's VAT and Yard's buyer service fee on this order (0 on older orders). Paid by
+    /// the shopper and kept by Yard: never part of the brand's earnings.
+    let vatMinor: Int
+    let vatRateBps: Int
+    let serviceFeeMinor: Int
+    /// subtotal + shipping + VAT + service fee.
     let totalMinor: Int
     let refundedMinor: Int
     let itemCount: Int
@@ -129,7 +141,7 @@ struct OrderSummary: Decodable, Identifiable, Hashable, Sendable {
     let states: OrderStates
     let service: String
 
-    init(id: String, reference: String, groupReference: String, checkoutId: String?, brand: OrderBrandRef, shipToPreview: OrderShipToPreview, placedAt: String, currency: String, subtotalMinor: Int, shippingMinor: Int, totalMinor: Int, refundedMinor: Int = 0, itemCount: Int, previewItems: [OrderPreviewItem], states: OrderStates, service: String = "standard") {
+    init(id: String, reference: String, groupReference: String, checkoutId: String?, brand: OrderBrandRef, shipToPreview: OrderShipToPreview, placedAt: String, currency: String, subtotalMinor: Int, shippingMinor: Int, totalMinor: Int, refundedMinor: Int = 0, itemCount: Int, previewItems: [OrderPreviewItem], states: OrderStates, service: String = "standard", vatMinor: Int = 0, vatRateBps: Int = 0, serviceFeeMinor: Int = 0) {
         self.id = id
         self.reference = reference
         self.groupReference = groupReference
@@ -140,6 +152,9 @@ struct OrderSummary: Decodable, Identifiable, Hashable, Sendable {
         self.currency = currency
         self.subtotalMinor = subtotalMinor
         self.shippingMinor = shippingMinor
+        self.vatMinor = vatMinor
+        self.vatRateBps = vatRateBps
+        self.serviceFeeMinor = serviceFeeMinor
         self.totalMinor = totalMinor
         self.refundedMinor = refundedMinor
         self.itemCount = itemCount
@@ -151,6 +166,7 @@ struct OrderSummary: Decodable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, reference, groupReference, checkoutId, brand, shipToPreview, placedAt, currency
         case subtotalMinor, shippingMinor, totalMinor, refundedMinor, itemCount, previewItems, states, service
+        case vatMinor, vatRateBps, serviceFeeMinor
     }
 
     init(from decoder: Decoder) throws {
@@ -165,6 +181,9 @@ struct OrderSummary: Decodable, Identifiable, Hashable, Sendable {
         currency = c.lenient(.currency, "USD")
         subtotalMinor = c.lenient(.subtotalMinor, 0)
         shippingMinor = c.lenient(.shippingMinor, 0)
+        vatMinor = c.lenient(.vatMinor, 0)
+        vatRateBps = c.lenient(.vatRateBps, 0)
+        serviceFeeMinor = c.lenient(.serviceFeeMinor, 0)
         totalMinor = c.lenient(.totalMinor, 0)
         refundedMinor = c.lenient(.refundedMinor, 0)
         itemCount = c.lenient(.itemCount, 0)
@@ -640,16 +659,19 @@ struct OrderDelivery: Decodable, Hashable, Sendable {
     let estimate: OrderEstimate?
     let shippedOn: String?
     let events: [ShipmentEvent]
+    /// "How far away is your order" (shopper only). Null or missing (older servers) → nothing shown.
+    let tracking: OrderTrackingDistance?
 
-    init(service: String = "standard", shipTo: OrderDeliveryShipTo?, estimate: OrderEstimate?, shippedOn: String?, events: [ShipmentEvent]) {
+    init(service: String = "standard", shipTo: OrderDeliveryShipTo?, estimate: OrderEstimate?, shippedOn: String?, events: [ShipmentEvent], tracking: OrderTrackingDistance? = nil) {
         self.service = service
         self.shipTo = shipTo
         self.estimate = estimate
         self.shippedOn = shippedOn
         self.events = events
+        self.tracking = tracking
     }
 
-    enum CodingKeys: String, CodingKey { case service, shipTo, estimate, shippedOn, events }
+    enum CodingKeys: String, CodingKey { case service, shipTo, estimate, shippedOn, events, tracking }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -659,6 +681,7 @@ struct OrderDelivery: Decodable, Hashable, Sendable {
         shippedOn = c.lenientOptional(.shippedOn, as: String.self)
         let raw: [OrderLenientItem<ShipmentEvent>] = c.lenient(.events, [])
         events = raw.compactMap { $0.value }
+        tracking = c.lenientOptional(.tracking, as: OrderTrackingDistance.self)
     }
 
     func lastEvent(_ status: String) -> ShipmentEvent? {
@@ -667,6 +690,73 @@ struct OrderDelivery: Decodable, Hashable, Sendable {
 
     func firstEvent(_ statuses: Set<String>) -> ShipmentEvent? {
         events.first { statuses.contains($0.status) }
+    }
+}
+
+/// DeliveryDto.tracking (docs/APP.md "Tracking distance"): a straight line from the brand's pickup
+/// point, or from where the courier last reported the parcel, to the shopper's address. Never a
+/// live position, and the note under `message` says which (the website's DistanceNotice).
+struct OrderTrackingDistance: Decodable, Hashable, Sendable {
+    /// "preparing" | "on_the_way" | "out_for_delivery".
+    let stage: String
+    /// Km to the address (under 10 km to 0.1, else whole km); nil for "in your city".
+    let distanceKm: Double?
+    /// "pickup" | "parcel" | nil.
+    let distanceFrom: String?
+    /// An end is a neighbourhood or city centre, not a geocoded address.
+    let approximate: Bool
+    let sameCity: Bool
+    /// The courier's words for where the parcel was last reported (distanceFrom "parcel").
+    let parcelLocation: String?
+    /// The website's sentence ("Your order is about 12 km away, at Ada's pickup point").
+    let message: String
+
+    init(stage: String, distanceKm: Double? = nil, distanceFrom: String? = nil, approximate: Bool = false, sameCity: Bool = false, parcelLocation: String? = nil, message: String) {
+        self.stage = stage
+        self.distanceKm = distanceKm
+        self.distanceFrom = distanceFrom
+        self.approximate = approximate
+        self.sameCity = sameCity
+        self.parcelLocation = parcelLocation
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey { case stage, distanceKm, distanceFrom, approximate, sameCity, parcelLocation, message }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stage = c.lenient(.stage, "")
+        distanceKm = c.lenientOptional(.distanceKm, as: Double.self)
+        distanceFrom = c.lenientOptional(.distanceFrom, as: String.self)
+        approximate = c.lenient(.approximate, false)
+        sameCity = c.lenient(.sameCity, false)
+        parcelLocation = c.lenientOptional(.parcelLocation, as: String.self)
+        message = c.lenient(.message, "")
+    }
+
+    /// The honesty note under the message (website: order-delivery.tsx DistanceNotice); none while
+    /// out for delivery.
+    var note: String? {
+        if stage == "out_for_delivery" { return nil }
+        if distanceFrom == "pickup" {
+            return "As the crow flies from the pickup point\(approximate ? ", by city" : ""). Updates when the courier reports where it is."
+        }
+        // The parcel's last reported place is already in `message` ("… (last reported in Ibadan hub)").
+        return approximate ? "As the crow flies, from the courier's last update (by city)." : "As the crow flies, from the courier's last update."
+    }
+}
+
+extension OrderDetail {
+    /// The distance notice to show, or nil: no tracking (or an empty message), and never once the
+    /// order is delivered, cancelled or refunded (the server sends null then too).
+    var distanceNotice: OrderTrackingDistance? {
+        guard let t = delivery?.tracking, !t.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        switch status {
+        case .delivered, .cancelled, .refunded, .refundRequested, .pendingPayment: return nil
+        default: break
+        }
+        if summary.states.fulfilment == "delivered" { return nil }
+        return t
     }
 }
 
@@ -724,6 +814,10 @@ struct OrderCheckout: Decodable, Hashable, Sendable {
     let currency: String
     let subtotalMinor: Int
     let shippingMinor: Int
+    /// VAT and Yard's buyer service fee for the whole checkout (0 on older checkouts).
+    let vatMinor: Int
+    let vatRateBps: Int
+    let serviceFeeMinor: Int
     let totalMinor: Int
     let orderIds: [String]
     let createdAt: String
@@ -731,13 +825,16 @@ struct OrderCheckout: Decodable, Hashable, Sendable {
     let failureReason: String?
     let payment: OrderCheckoutPayment?
 
-    init(id: String, status: String, reference: String?, currency: String, subtotalMinor: Int, shippingMinor: Int, totalMinor: Int, orderIds: [String], createdAt: String, paidAt: String?, failureReason: String? = nil, payment: OrderCheckoutPayment?) {
+    init(id: String, status: String, reference: String?, currency: String, subtotalMinor: Int, shippingMinor: Int, totalMinor: Int, orderIds: [String], createdAt: String, paidAt: String?, failureReason: String? = nil, payment: OrderCheckoutPayment?, vatMinor: Int = 0, vatRateBps: Int = 0, serviceFeeMinor: Int = 0) {
         self.id = id
         self.status = status
         self.reference = reference
         self.currency = currency
         self.subtotalMinor = subtotalMinor
         self.shippingMinor = shippingMinor
+        self.vatMinor = vatMinor
+        self.vatRateBps = vatRateBps
+        self.serviceFeeMinor = serviceFeeMinor
         self.totalMinor = totalMinor
         self.orderIds = orderIds
         self.createdAt = createdAt
@@ -746,7 +843,7 @@ struct OrderCheckout: Decodable, Hashable, Sendable {
         self.payment = payment
     }
 
-    enum CodingKeys: String, CodingKey { case id, status, reference, currency, subtotalMinor, shippingMinor, totalMinor, orderIds, createdAt, paidAt, failureReason, payment }
+    enum CodingKeys: String, CodingKey { case id, status, reference, currency, subtotalMinor, shippingMinor, vatMinor, vatRateBps, serviceFeeMinor, totalMinor, orderIds, createdAt, paidAt, failureReason, payment }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -756,6 +853,9 @@ struct OrderCheckout: Decodable, Hashable, Sendable {
         currency = c.lenient(.currency, "USD")
         subtotalMinor = c.lenient(.subtotalMinor, 0)
         shippingMinor = c.lenient(.shippingMinor, 0)
+        vatMinor = c.lenient(.vatMinor, 0)
+        vatRateBps = c.lenient(.vatRateBps, 0)
+        serviceFeeMinor = c.lenient(.serviceFeeMinor, 0)
         totalMinor = c.lenient(.totalMinor, 0)
         orderIds = c.lenient(.orderIds, [])
         createdAt = c.lenient(.createdAt, "")
