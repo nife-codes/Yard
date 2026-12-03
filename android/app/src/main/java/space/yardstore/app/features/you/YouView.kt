@@ -172,6 +172,7 @@ fun YouView() {
                     shopper?.brands.isNullOrEmpty() && signedIn -> SettingsRow("Sell on Yard", Icons.Outlined.Storefront, Modifier.youRowClick { studio.openApplication() })
                     !signedIn -> SettingsRow("Sell on Yard", Icons.Outlined.Storefront, Modifier.youRowClick { YouWebPage.Sell.open(context, dark) })
                 }
+                // Yard admins with no Studio of their own open Admin from here.
             }
 
             // Help: the native Yard Support thread, and the website's help centre.
