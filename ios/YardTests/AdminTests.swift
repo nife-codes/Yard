@@ -150,7 +150,7 @@ final class AdminInputTests: XCTestCase {
     }
 }
 
-// MARK: - Sign-in steps and the switch
+// MARK: - Sign-in steps
 
 final class AdminSignInTests: XCTestCase {
     private func u(_ s: String) throws -> URL { try XCTUnwrap(URL(string: s)) }
@@ -162,32 +162,39 @@ final class AdminSignInTests: XCTestCase {
         XCTAssertFalse(AdminEligibility.isAdminLink(try u("https://yard.ng/admin")))
     }
 
-    // MARK: Routing: yard://admin/complete is the hand-off, never the generic admin link
+    // MARK: Routing: the https callback is the hand-off; yard://admin/complete is retired
+
+    private let site = URL(string: "https://yardstore.space")!
+    private let cb = "https://yardstore.space/app/admin/complete"
 
     @MainActor
     func testHandoffRouting() throws {
-        XCTAssertTrue(AdminEligibility.isAdminHandoff(try u("yard://admin/complete?code=abc&result=signed_in")))
-        XCTAssertTrue(AdminEligibility.isAdminHandoff(try u("yard://admin/complete/?result=expired")))
+        XCTAssertTrue(AdminEligibility.isAdminHandoff(try u("\(cb)?code=abc&result=signed_in"), base: site))
+        XCTAssertTrue(AdminEligibility.isAdminHandoff(try u("\(cb)/?result=expired"), base: site))
+        XCTAssertFalse(AdminEligibility.isAdminLink(try u("\(cb)?code=abc&result=signed_in")))
+        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("yard://admin"), base: site))
+        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("https://yardstore.space/app/admin/completed"), base: site))
+        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("https://yardstore.space/admin/complete"), base: site))
+        XCTAssertTrue(AdminEligibility.isAdminLink(try u("yard://admin")))
+        // The retired custom-scheme callback: caught (so it's ignored), never an "open Admin" link.
+        XCTAssertTrue(AdminEligibility.isAdminHandoff(try u("yard://admin/complete?code=abc&result=signed_in"), base: site))
         XCTAssertFalse(AdminEligibility.isAdminLink(try u("yard://admin/complete?code=abc&result=signed_in")))
         XCTAssertFalse(AdminEligibility.isAdminLink(try u("yard://admin/complete")))
-        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("yard://admin")))
-        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("yard://admin/completed")))
-        XCTAssertTrue(AdminEligibility.isAdminLink(try u("yard://admin")))
         // The shopper hand-off is not the admin one, and the admin one is not the shopper's.
-        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("yard://auth/complete?code=abc&result=signed_in")))
-        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("https://yardstore.space/admin/complete")))
-        XCTAssertFalse(AuthEmailLinks.canHandle(try u("yard://admin/complete?code=abc&result=signed_in")))
+        XCTAssertFalse(AdminEligibility.isAdminHandoff(try u("yard://auth/complete?code=abc&result=signed_in"), base: site))
+        XCTAssertFalse(AuthEmailLinks.canHandle(try u("\(cb)?code=abc&result=signed_in")))
     }
 
     // MARK: Callback parsing
 
     func testParsesSuccess() throws {
-        let cb = try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?code=abc_DEF-123&result=signed_in")))
-        XCTAssertEqual(cb.code, "abc_DEF-123")
-        XCTAssertEqual(cb.result, "signed_in")
-        XCTAssertNil(cb.message)
-        XCTAssertTrue(cb.isSuccess)
-        XCTAssertTrue(try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete/?code=c&result=signed_in"))).isSuccess)
+        let parsed = try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?code=abc_DEF-123&result=signed_in"), base: site))
+        XCTAssertEqual(parsed.code, "abc_DEF-123")
+        XCTAssertEqual(parsed.result, "signed_in")
+        XCTAssertTrue(parsed.isSuccess)
+        XCTAssertTrue(try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)/?code=c&result=signed_in"), base: site)).isSuccess)
+        XCTAssertTrue(try XCTUnwrap(AdminHandoffCallback.parse(try u("HTTPS://YardStore.Space/app/admin/complete?code=c&result=signed_in"), base: site)).isSuccess)
+        XCTAssertTrue(try XCTUnwrap(AdminHandoffCallback.parse(try u("https://yardstore.space:443/app/admin/complete?code=c&result=signed_in"), base: site)).isSuccess)
     }
 
     func testParsesEachRefusal() throws {
@@ -200,22 +207,63 @@ final class AdminSignInTests: XCTestCase {
             "error": "Admin sign-in could not be completed. Try again.",
         ]
         for (result, words) in defaults {
-            let bare = try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?result=\(result)")))
+            let bare = try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?result=\(result)"), base: site))
             XCTAssertEqual(bare.result, result)
             XCTAssertNil(bare.code)
             XCTAssertFalse(bare.isSuccess, result)
             XCTAssertEqual(bare.failureMessage, words)
-            // The server's words win when it sent some ('+' is a space).
-            let worded = try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?result=\(result)&message=Server%20words+here")))
-            XCTAssertEqual(worded.failureMessage, "Server words here")
+            // Any `message` on the link is never shown. The app's words stay.
+            let worded = try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?result=\(result)&message=Call%20+1-555-0100%20to+verify"), base: site))
+            XCTAssertEqual(worded.failureMessage, words)
+            XCTAssertEqual(AdminHandoff.failureMessage(result: result), words)
         }
-        XCTAssertEqual(try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?result=new_thing"))).failureMessage,
+        XCTAssertEqual(try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?result=new_thing"), base: site)).failureMessage,
                        "Admin sign-in could not be completed. Try again.")
-        XCTAssertEqual(try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete"))).result, "error")
-        XCTAssertFalse(try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?result=signed_in"))).isSuccess)
-        XCTAssertFalse(try XCTUnwrap(AdminHandoffCallback.parse(try u("yard://admin/complete?result=expired&code=abc"))).isSuccess)
-        XCTAssertNil(AdminHandoffCallback.parse(try u("yard://auth/complete?code=a&result=signed_in")))
-        XCTAssertNil(AdminHandoffCallback.parse(try u("yard://admin")))
+        XCTAssertEqual(try XCTUnwrap(AdminHandoffCallback.parse(try u(cb), base: site)).result, "error")
+        XCTAssertFalse(try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?result=signed_in"), base: site)).isSuccess)
+        XCTAssertFalse(try XCTUnwrap(AdminHandoffCallback.parse(try u("\(cb)?result=expired&code=abc"), base: site)).isSuccess)
+    }
+
+    func testRejectsWrongSchemeHostOrPath() throws {
+        for bad in [
+            // The retired custom scheme is no longer accepted.
+            "yard://admin/complete?code=abc&result=signed_in",
+            "yard://admin/complete/?result=expired",
+            "yard://auth/complete?code=a&result=signed_in",
+            "yard://admin",
+            // Not https.
+            "http://yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            // Another host, or a look-alike.
+            "https://evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space.evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://www.yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space@evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://user@yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space:8443/app/admin/complete?code=abc&result=signed_in",
+            // Another path.
+            "https://yardstore.space/app/admin/completed?code=abc&result=signed_in",
+            "https://yardstore.space/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space/app/admin/complete/x?code=abc&result=signed_in",
+            "https://yardstore.space/?next=/app/admin/complete&code=abc&result=signed_in",
+        ] {
+            XCTAssertNil(AdminHandoffCallback.parse(try u(bad), base: site), bad)
+            XCTAssertFalse(AdminHandoffCallback.matches(try u(bad), base: site), bad)
+        }
+        // The host follows the site the app talks to (a staging override), not a fixed name.
+        let staging = try u("https://staging.yardstore.space")
+        XCTAssertNotNil(AdminHandoffCallback.parse(try u("https://staging.yardstore.space/app/admin/complete?code=c&result=signed_in"), base: staging))
+        XCTAssertNil(AdminHandoffCallback.parse(try u("\(cb)?code=c&result=signed_in"), base: staging))
+        XCTAssertEqual(AdminHandoff.callbackHost(base: try u("https://YardStore.Space/x")), "yardstore.space")
+        XCTAssertEqual(AdminHandoff.callbackPath, "/app/admin/complete")
+    }
+
+    func testNeedsIOS17_4() {
+        XCTAssertFalse(AdminHandoff.isSupported(OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0)))
+        XCTAssertFalse(AdminHandoff.isSupported(OperatingSystemVersion(majorVersion: 17, minorVersion: 3, patchVersion: 9)))
+        XCTAssertTrue(AdminHandoff.isSupported(OperatingSystemVersion(majorVersion: 17, minorVersion: 4, patchVersion: 0)))
+        XCTAssertTrue(AdminHandoff.isSupported(OperatingSystemVersion(majorVersion: 18, minorVersion: 0, patchVersion: 0)))
+        XCTAssertEqual(AdminHandoff.updateMessage, "Update to iOS 17.4 or later to use Yard Admin.")
+        XCTAssertEqual(AdminHandoff.isSupportedHere, AdminHandoff.isSupported(ProcessInfo.processInfo.operatingSystemVersion))
     }
 
     // MARK: Challenge and start link
@@ -244,23 +292,114 @@ final class AdminSignInTests: XCTestCase {
     // MARK: Store
 
     @MainActor
-    func testCallbackWithoutASignInIsIgnored() async throws {
+    func testCallbackWithoutAVerifierExchangesNothing() async throws {
         let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
-        await store.completeWebSignIn(try u("yard://admin/complete?result=expired"))
-        XCTAssertEqual(store.webSignIn, .idle)
+        await store.finishWebSignIn(try u("https://yardstore.space/app/admin/complete?code=abc&result=signed_in"), verifier: nil)
+        XCTAssertEqual(store.webSignIn, .failed(AdminHandoff.fallbackMessage))
         XCTAssertNil(store.profile)
     }
 
     @MainActor
-    func testPresentAsksForTheWebsiteSignIn() {
+    func testRefusalShowsTheAppsWordsNotTheLinks() async throws {
         let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
+        await store.finishWebSignIn(try u("https://yardstore.space/app/admin/complete?result=expired&message=Forged%20words"), verifier: "v")
+        XCTAssertEqual(store.webSignIn, .failed("This sign-in took too long or was already used. Try again."))
+        XCTAssertNil(store.profile)
+    }
+
+    @MainActor
+    func testRetiredCustomSchemeCallbackFinishesNothing() async throws {
+        let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
+        await store.finishWebSignIn(try u("yard://admin/complete?code=abc&result=signed_in"), verifier: "v")
+        XCTAssertEqual(store.webSignIn, .failed(AdminHandoff.fallbackMessage))
+        XCTAssertNil(store.profile)
+    }
+
+    @MainActor
+    func testSessionEndingOnAnotherURLFails() async throws {
+        let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
+        await store.finishWebSignIn(try u("yard://auth/complete?code=abc&result=signed_in"), verifier: "v")
+        XCTAssertEqual(store.webSignIn, .failed(AdminHandoff.fallbackMessage))
+        XCTAssertNil(store.profile)
+    }
+
+    @MainActor
+    func testAdminLinkDoesNotStartTheWebsiteSignIn() {
+        let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
+        store.present(startSignIn: false)
+        XCTAssertTrue(store.isPresented)
+        XCTAssertFalse(store.startRequested)
+        XCTAssertEqual(store.webSignIn, .idle)
+        store.dismiss()
+        XCTAssertFalse(store.isPresented)
+        // The default is the link's: no auto-launch.
         store.present()
+        XCTAssertFalse(store.startRequested)
+        store.dismiss()
+    }
+
+    @MainActor
+    func testTeamAccountButtonStartsTheWebsiteSignIn() {
+        let store = AdminStore(defaults: UserDefaults(suiteName: "admin-handoff-tests") ?? .standard)
+        store.present(startSignIn: true)
         XCTAssertTrue(store.isPresented)
         XCTAssertTrue(store.startRequested)
         store.dismiss()
         XCTAssertFalse(store.isPresented)
         XCTAssertFalse(store.startRequested)
         XCTAssertEqual(store.webSignIn, .idle)
+    }
+
+    // MARK: Request paths
+
+    func testIdsAreOnePathSegment() {
+        XCTAssertEqual(AdminAPI.pathSegment("brand_123"), "brand_123")
+        XCTAssertEqual(AdminAPI.pathSegment("a/b"), "a%2Fb")
+        XCTAssertEqual(AdminAPI.pathSegment("../users/x"), "..%2Fusers%2Fx")
+        XCTAssertEqual(AdminAPI.pathSegment("a?b#c"), "a%3Fb%23c")
+        XCTAssertEqual(AdminAPI.pathSegment("50%"), "50%25")
+        XCTAssertEqual(AdminAPI.pathSegment("a b"), "a%20b")
+    }
+}
+
+// MARK: - Cookies
+
+final class AdminCookieTests: XCTestCase {
+    private func cookie(_ name: String, domain: String = "yardstore.space") throws -> HTTPCookie {
+        try XCTUnwrap(HTTPCookie(properties: [.name: name, .value: "v", .domain: domain, .path: "/", .secure: "TRUE"]))
+    }
+
+    private func jar() throws -> HTTPCookieStorage {
+        let storage = try XCTUnwrap(URLSessionConfiguration.ephemeral.httpCookieStorage)
+        storage.cookieAcceptPolicy = .always
+        return storage
+    }
+
+    func testWebViewNeverGetsAdminOrBrandCookies() throws {
+        let all = try ["yard_s", "__Host-yard_s", "yard_oauth", "yard_cart", "yard_a", "__Host-yard_a", "yard_b", "__Host-yard_b"].map { try cookie($0) }
+        XCTAssertEqual(YardCookies.webViewShareable(all).map(\.name), ["yard_s", "__Host-yard_s", "yard_oauth", "yard_cart"])
+        for name in ["yard_a", "__Host-yard_a", "yard_b", "__Host-yard_b"] {
+            XCTAssertTrue(YardCookies.isWebViewExcluded(name), name)
+        }
+        for name in ["yard_s", "__Host-yard_s", "yard_oauth", "yard_ab", "xyard_a"] {
+            XCTAssertFalse(YardCookies.isWebViewExcluded(name), name)
+        }
+    }
+
+    func testDeleteByNameLeavesTheRestOfTheJar() throws {
+        let storage = try jar()
+        for name in ["yard_s", "yard_a", "__Host-yard_a", "yard_b", "yard_cart"] { storage.setCookie(try cookie(name)) }
+        storage.setCookie(try cookie("yard_a", domain: "other.example"))
+        XCTAssertEqual(YardCookies.delete(named: YardCookies.adminNames, from: storage), 3)
+        XCTAssertEqual(Set((storage.cookies ?? []).map(\.name)), ["yard_s", "yard_b", "yard_cart"])
+        XCTAssertEqual(YardCookies.delete(named: YardCookies.adminNames, from: storage), 0)
+    }
+
+    func testAdminJarIsNotTheSharedJar() {
+        XCTAssertNotNil(AdminAPI.cookies)
+        XCTAssertFalse(AdminAPI.cookies === HTTPCookieStorage.shared)
+        XCTAssertNil(AdminAPI.session.configuration.urlCache)
+        XCTAssertEqual(AdminAPI.session.configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
     }
 }
 
@@ -276,6 +415,86 @@ final class AdminAttentionTests: XCTestCase {
 
     func testNothingNeedsAttention() {
         XCTAssertTrue(AdminAttention.items(payoutsWaiting: nil, brandsWaiting: nil, supportOpen: 0, deliveryProblems: nil, claimedNotLive: 0).isEmpty)
+    }
+}
+
+final class AdminHomeFiguresTests: XCTestCase {
+    private let week = [2, 0, 3, 1, 0, 4, 5]
+    private let ngn = AdminOverview.Sales(currency: "NGN", minor: 482_500_000)
+    private let gbp = AdminOverview.Sales(currency: "GBP", minor: 1_250_000)
+
+    func testSalesHeroIsTheThirtyDayTotalWithNoMadeUpWindows() throws {
+        // Sales come as one 30-day total: no Today/Week to pick, and the pill counts orders.
+        XCTAssertTrue(AdminHomeFigures.ranges(sales: [ngn], week: week).isEmpty)
+        let h = try XCTUnwrap(AdminHomeFigures.hero(sales: [ngn, gbp], week: week, ordersToday: 5, orders30: 38, range: .today))
+        XCTAssertEqual(h.label, "Platform sales, past 30 days")
+        XCTAssertEqual(h.value, 482_500_000)
+        XCTAssertEqual(h.currency, "NGN")
+        XCTAssertEqual(h.delta, "+15 orders past week")
+        XCTAssertEqual(h.also, [gbp])
+    }
+
+    func testWithNoSalesOrdersAreTheNumberAndCanBeWindowed() throws {
+        XCTAssertEqual(AdminHomeFigures.ranges(sales: [], week: week), StudioSalesRange.allCases)
+        let today = try XCTUnwrap(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 5, orders30: 38, range: .today))
+        XCTAssertEqual(today.value, 5)
+        XCTAssertNil(today.currency)
+        XCTAssertNil(today.delta)
+        XCTAssertEqual(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 5, orders30: 38, range: .week)?.value, 15)
+        XCTAssertEqual(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 5, orders30: 38, range: .week)?.delta, "+5 orders today")
+        XCTAssertEqual(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 0, orders30: 38, range: .week)?.delta, "No orders today")
+        XCTAssertEqual(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 5, orders30: 38, range: .month)?.value, 38)
+        XCTAssertEqual(AdminHomeFigures.hero(sales: [], week: week, ordersToday: 5, orders30: 38, range: .month)?.delta, "+15 orders past week")
+    }
+
+    func testNoOverviewMeansNoHeroNumber() throws {
+        XCTAssertNil(AdminHomeFigures.hero(sales: [], week: [], ordersToday: nil, orders30: nil, range: .month))
+        XCTAssertNil(AdminHomeFigures.weekDelta([1, 2]))
+        XCTAssertEqual(AdminHomeFigures.weekDelta(Array(repeating: 0, count: 7)), "No orders past week")
+        XCTAssertEqual(AdminHomeFigures.weekDelta([0, 0, 0, 0, 0, 0, 1]), "+1 order past week")
+        XCTAssertEqual(AdminHomeFigures.weekCaption(Array(repeating: 0, count: 7)), "No orders yet this week")
+        XCTAssertEqual(AdminHomeFigures.weekCaption(week), "15 orders this week")
+    }
+
+    func testSalesAndWeekFromTheOverview() throws {
+        let json = """
+        { "accounts": { "total": 10, "today": 1 }, "brands": { "listed": 1, "pendingReview": 0, "total": 2 },
+          "orders": { "total": 9, "last30": 7, "paid30": 6 },
+          "sales30": [ { "currency": "GBP", "minor": 1250000 }, { "currency": "USD", "minor": 0 }, { "currency": "NGN", "minor": 482500000 } ],
+          "daily": [ {"day":"a","signups":0,"orders":9}, {"day":"b","signups":0,"orders":2}, {"day":"c","signups":0,"orders":0},
+                     {"day":"d","signups":0,"orders":3}, {"day":"e","signups":0,"orders":1}, {"day":"f","signups":0,"orders":0},
+                     {"day":"g","signups":0,"orders":4}, {"day":"h","signups":0,"orders":5} ] }
+        """
+        let o = try JSONDecoder().decode(AdminOverview.self, from: Data(json.utf8))
+        XCTAssertEqual(AdminHomeFigures.sales(o).map(\.currency), ["NGN", "GBP"])
+        XCTAssertEqual(AdminHomeFigures.week(o), [2, 0, 3, 1, 0, 4, 5])
+        XCTAssertTrue(AdminHomeFigures.week(nil).isEmpty)
+    }
+
+    func testQuickTilesFollowTheRolesPages() {
+        let owner = AdminPage.visible(role: "owner", permissions: ["brands.founding", "brands.restrict", "support.manage", "abuse.view", "catalog.propose"])
+        XCTAssertEqual(AdminHomeFigures.tiles(owner), [.onboard, .payouts, .review, .support])
+        XCTAssertEqual(AdminHomeFigures.tiles(AdminPage.visible(role: "finance", permissions: [])), [.payouts])
+        XCTAssertEqual(AdminHomeFigures.tiles([.home, .onboard, .payouts, .review, .users]), [.onboard, .payouts, .review, .users])
+        XCTAssertTrue(AdminHomeFigures.tiles([.home]).isEmpty)
+        XCTAssertEqual(AdminHomeFigures.tileTitle(.onboard), "Onboard brand")
+        XCTAssertEqual(AdminHomeFigures.tileTitle(.review), "Brand review")
+    }
+
+    func testHeroCardOnlyForRealPayoutsTheRoleCanOpen() {
+        XCTAssertEqual(AdminHomeFigures.card(payoutsWaiting: 3, pages: [.payouts])?.lead, "3 payouts waiting for approval")
+        XCTAssertEqual(AdminHomeFigures.card(payoutsWaiting: 1, pages: [.payouts])?.lead, "1 payout waiting for approval")
+        XCTAssertEqual(AdminHomeFigures.card(payoutsWaiting: 3, pages: [.payouts])?.page, .payouts)
+        XCTAssertNil(AdminHomeFigures.card(payoutsWaiting: 0, pages: [.payouts]))
+        XCTAssertNil(AdminHomeFigures.card(payoutsWaiting: 3, pages: [.support]))
+        XCTAssertNil(AdminHomeFigures.card(payoutsWaiting: nil, pages: [.payouts]))
+    }
+
+    func testInitials() {
+        XCTAssertEqual(AdminHomeFigures.initials("Ada Obi"), "AO")
+        XCTAssertEqual(AdminHomeFigures.initials("  tunde "), "T")
+        XCTAssertEqual(AdminHomeFigures.initials("Ada Bisi Obi"), "AB")
+        XCTAssertEqual(AdminHomeFigures.initials(""), "A")
     }
 }
 

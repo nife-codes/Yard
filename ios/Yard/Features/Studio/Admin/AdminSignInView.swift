@@ -1,10 +1,13 @@
 import SwiftUI
 
 /// Admin sign-in: the Control Center's own sign-in on the website (password, then the
-/// authenticator code), opened in an ASWebAuthenticationSession and finished through
-/// `yard://admin/complete` (`AdminStore.startWebSignIn`). No password or code is typed in the app.
-/// Opens the website straight away when `AdminStore.present()` asked for it; "Try again" starts
-/// a new sign-in. A separate admin session (`yard_a`); the shopper and brand sessions stay as they are.
+/// authenticator code), opened in an ASWebAuthenticationSession and finished through the site's
+/// https callback (`AdminStore.startWebSignIn`, iOS 17.4+: below that the screen only says to
+/// update). No password or code is typed in the app.
+/// Neutral words, and nothing opens until "Continue on the website" is tapped (`yard://admin` can be
+/// opened by anyone). Only `AdminStore.present(startSignIn: true)` (the person already tapped "Sign
+/// in to Yard Admin") opens the website straight away; "Try again" starts a new sign-in. A separate
+/// admin session (`yard_a`); the shopper and brand sessions stay as they are.
 @MainActor
 struct AdminSignInView: View {
     @Environment(AdminStore.self) private var admin
@@ -14,10 +17,10 @@ struct AdminSignInView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.xl) {
                 VStack(alignment: .leading, spacing: Spacing.s) {
-                    Text("Admin")
+                    Text("Sign in")
                         .yardDisplay(40)
                         .foregroundStyle(Color.yard.ink)
-                    Text("Sign in with the Control Center on the Yard website: your password, then your authenticator code.")
+                    Text("Continue on the Yard website to sign in.")
                         .font(.yardCallout)
                         .foregroundStyle(Color.yard.ink2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -45,7 +48,7 @@ struct AdminSignInView: View {
         }
         .sensoryFeedback(.error, trigger: failureMessage) { _, new in new != nil }
         .task {
-            if admin.startRequested { await admin.startWebSignIn() }
+            if admin.startRequested && AdminHandoff.isSupportedHere { await admin.startWebSignIn() }
         }
     }
 
@@ -56,9 +59,19 @@ struct AdminSignInView: View {
 
     @ViewBuilder
     private var content: some View {
+        if !AdminHandoff.isSupportedHere {
+            // No https callback below iOS 17.4, and no custom-scheme fallback: nothing to start.
+            AdminErrorLine(message: AdminHandoff.updateMessage)
+        } else {
+            signInSteps
+        }
+    }
+
+    @ViewBuilder
+    private var signInSteps: some View {
         switch admin.webSignIn {
         case .idle:
-            YardButton("Sign in on the website") { start() }
+            YardButton("Continue on the website") { start() }
         case .waiting:
             VStack(alignment: .leading, spacing: Spacing.m) {
                 Text("Finish signing in on the website. You'll come back here when you're done.")

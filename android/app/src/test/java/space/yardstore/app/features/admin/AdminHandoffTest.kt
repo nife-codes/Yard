@@ -4,6 +4,8 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.QueueDispatcher
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +13,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import space.yardstore.app.core.Config
 import space.yardstore.app.core.networking.APIClient
 import space.yardstore.app.core.networking.PersistentCookieJar
 import space.yardstore.app.core.stores.SessionStore
@@ -19,13 +22,18 @@ import space.yardstore.app.features.auth.AuthPkce
 class AdminHandoffTest {
     // region Callback parsing
 
+    private val site = "https://yardstore.space".toHttpUrl()
+    private val callback = "https://yardstore.space/app/admin/complete"
+
     @Test fun parsesSuccess() {
-        val cb = AdminHandoffCallback.parse("yard://admin/complete?code=abc_DEF-123&result=signed_in")!!
+        val cb = AdminHandoffCallback.parse("$callback?code=abc_DEF-123&result=signed_in", site)!!
         assertEquals("abc_DEF-123", cb.code)
         assertEquals("signed_in", cb.result)
-        assertNull(cb.message)
         assertTrue(cb.isSuccess)
-        assertTrue(AdminHandoffCallback.parse("yard://admin/complete/?code=c&result=signed_in")!!.isSuccess)
+        assertTrue(AdminHandoffCallback.parse("$callback/?code=c&result=signed_in", site)!!.isSuccess)
+        assertTrue(AdminHandoffCallback.parse("HTTPS://YardStore.Space/app/admin/complete?code=c&result=signed_in", site)!!.isSuccess)
+        assertTrue(AdminHandoffCallback.parse("https://yardstore.space:443/app/admin/complete?code=c&result=signed_in", site)!!.isSuccess)
+        assertEquals("/app/admin/complete", AdminHandoff.CALLBACK_PATH)
     }
 
     @Test fun parsesEachRefusal() {
@@ -38,30 +46,76 @@ class AdminHandoffTest {
             "error" to "Admin sign-in could not be completed. Try again.",
         )
         for ((result, words) in defaults) {
-            val bare = AdminHandoffCallback.parse("yard://admin/complete?result=$result")!!
+            val bare = AdminHandoffCallback.parse("$callback?result=$result", site)!!
             assertEquals(result, bare.result)
             assertNull(bare.code)
             assertFalse(result, bare.isSuccess)
             assertEquals(words, bare.failureMessage)
-            // The server's words win when it sent some.
-            val worded = AdminHandoffCallback.parse("yard://admin/complete?result=$result&message=Server%20words+here")!!
-            assertEquals("Server words here", worded.failureMessage)
+            // Any `message` on the link is never shown: the app's words stay.
+            val worded = AdminHandoffCallback.parse("$callback?result=$result&message=Call%20+1-555-0100%20to+verify", site)!!
+            assertEquals(words, worded.failureMessage)
+            assertEquals(words, AdminHandoff.failureMessage(result))
         }
-        // Unknown result without words, a missing result, and "signed_in" without a code.
-        assertEquals("Admin sign-in could not be completed. Try again.", AdminHandoffCallback.parse("yard://admin/complete?result=new_thing")!!.failureMessage)
-        assertEquals("error", AdminHandoffCallback.parse("yard://admin/complete")!!.result)
-        assertFalse(AdminHandoffCallback.parse("yard://admin/complete?result=signed_in")!!.isSuccess)
-        assertFalse(AdminHandoffCallback.parse("yard://admin/complete?result=expired&code=abc")!!.isSuccess)
+        // Unknown result, a missing result, and "signed_in" without a code.
+        assertEquals("Admin sign-in could not be completed. Try again.", AdminHandoffCallback.parse("$callback?result=new_thing", site)!!.failureMessage)
+        assertEquals("error", AdminHandoffCallback.parse(callback, site)!!.result)
+        assertFalse(AdminHandoffCallback.parse("$callback?result=signed_in", site)!!.isSuccess)
+        assertFalse(AdminHandoffCallback.parse("$callback?result=expired&code=abc", site)!!.isSuccess)
     }
 
-    @Test fun onlyTheAdminHandoffMatches() {
-        assertTrue(AdminHandoffCallback.matches("yard://admin/complete"))
-        assertTrue(AdminHandoffCallback.matches("YARD://ADMIN/complete?result=x"))
-        assertFalse(AdminHandoffCallback.matches("yard://admin"))
-        assertFalse(AdminHandoffCallback.matches("yard://admin/completed"))
-        assertFalse(AdminHandoffCallback.matches("yard://auth/complete?code=a"))
-        assertFalse(AdminHandoffCallback.matches("https://yardstore.space/admin/complete"))
-        assertNull(AdminHandoffCallback.parse("yard://auth/complete?code=a&result=signed_in"))
+    @Test fun wrongSchemeHostOrPathIsRejected() {
+        for (bad in listOf(
+            // The retired custom scheme is no longer accepted.
+            "yard://admin/complete?code=abc&result=signed_in",
+            "YARD://ADMIN/complete?result=x",
+            "yard://admin",
+            "yard://auth/complete?code=a&result=signed_in",
+            // Not https.
+            "http://yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            // Another host, or a look-alike.
+            "https://evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space.evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://www.yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space@evil.example/app/admin/complete?code=abc&result=signed_in",
+            "https://user@yardstore.space/app/admin/complete?code=abc&result=signed_in",
+            "https://yardstore.space:8443/app/admin/complete?code=abc&result=signed_in",
+            // Another path.
+            "https://yardstore.space/app/admin/completed?code=abc",
+            "https://yardstore.space/admin/complete?code=abc",
+            "https://yardstore.space/app/admin/complete/x?code=abc",
+            "https://yardstore.space/?next=/app/admin/complete&code=abc",
+            "not a url",
+        )) {
+            assertFalse(bad, AdminHandoffCallback.matches(bad, site))
+            assertNull(bad, AdminHandoffCallback.parse(bad, site))
+        }
+        // The host follows the site the app talks to (a dev override), not a fixed name.
+        val staging = "https://staging.yardstore.space".toHttpUrl()
+        assertTrue(AdminHandoffCallback.matches("https://staging.yardstore.space/app/admin/complete?code=c", staging))
+        assertFalse(AdminHandoffCallback.matches("$callback?code=c", staging))
+    }
+
+    @Test fun retiredSchemeIsRecognisedOnlyToBeIgnored() {
+        assertTrue(AdminHandoffCallback.isRetired("yard://admin/complete"))
+        assertTrue(AdminHandoffCallback.isRetired("YARD://ADMIN/complete/?result=x"))
+        assertFalse(AdminHandoffCallback.isRetired("yard://admin"))
+        assertFalse(AdminHandoffCallback.isRetired("yard://admin/completed"))
+        assertFalse(AdminHandoffCallback.isRetired("$callback?code=c"))
+    }
+
+    @Test fun idsAreEncodedAsOnePathSegment() {
+        assertEquals("brand_123", Config.encodePathSegment("brand_123"))
+        assertEquals("a%2Fb", Config.encodePathSegment("a/b"))
+        assertEquals("..%2Fusers%2Fx", Config.encodePathSegment("../users/x"))
+        assertEquals("a%3Fb%23c", Config.encodePathSegment("a?b#c"))
+        assertEquals("50%25", Config.encodePathSegment("50%"))
+        // The general path encoder still keeps '/'.
+        assertEquals("a/b", Config.encodePath("a/b"))
+    }
+
+    @Test fun claimLinkClipIsMarkedSensitive() {
+        assertEquals("android.content.extra.IS_SENSITIVE", sensitiveClipKey(26))
+        assertEquals("android.content.extra.IS_SENSITIVE", sensitiveClipKey(33))
     }
 
     // endregion
@@ -97,12 +151,44 @@ class AdminHandoffTest {
 
     private lateinit var server: MockWebServer
     private lateinit var store: AdminStore
+    private lateinit var jar: PersistentCookieJar
+    private lateinit var session: SessionStore
 
     @Before fun setUp() {
         server = MockWebServer()
+        // Nothing queued answers 404 at once (a retried, dropped connection must not hang a test).
+        (server.dispatcher as QueueDispatcher).setFailFast(true)
         server.start()
-        val api = APIClient(APIClient.buildHttpClient(PersistentCookieJar(null)))
-        store = AdminStore(api, SessionStore(api), AdminPrefs { null }, baseOverride = server.url("/").toString())
+        jar = PersistentCookieJar(null)
+        // Every request (SessionStore's relative paths included) goes to the mock server.
+        val http = APIClient.buildHttpClient(jar).newBuilder()
+            .addInterceptor { chain ->
+                val r = chain.request()
+                chain.proceed(r.newBuilder().url(r.url.newBuilder().scheme("http").host(server.hostName).port(server.port).build()).build())
+            }
+            .build()
+        val api = APIClient(http)
+        session = SessionStore(api)
+        store = AdminStore(api, session, AdminPrefs { null }, baseOverride = server.url("/").toString())
+    }
+
+    /** The https callback on the site the store talks to (the mock server's host). */
+    private val cb get() = "https://${server.url("/").host}/app/admin/complete"
+
+    private val profileJson = """{"id":"a1","name":"Ada","role":"owner","permissions":["support.manage"],"demo":false,"photoSrc":null}"""
+
+    /** Signs in through the hand-off; the exchange sets `yard_a` (and the test's other cookie). */
+    private suspend fun signIn() {
+        store.beginWebSignIn()
+        server.enqueue(
+            json("""{"status":"signed_in","actor":"admin","profile":$profileJson}""")
+                .addHeader("Set-Cookie", "yard_a=admin-token; Path=/; HttpOnly; Max-Age=43200")
+                .addHeader("Set-Cookie", "yard_cart=cart-token; Path=/; Max-Age=86400"),
+        )
+        store.completeWebSignIn("$cb?code=the-code&result=signed_in")
+        assertEquals("a1", store.profile?.id)
+        assertEquals(setOf("yard_a", "yard_cart"), jar.all().map { it.name }.toSet())
+        server.takeRequest()
     }
 
     @After fun tearDown() {
@@ -112,14 +198,26 @@ class AdminHandoffTest {
     private fun json(body: String, code: Int = 200) = MockResponse().setResponseCode(code).setHeader("Content-Type", "application/json").setBody(body)
 
     @Test fun callbackWithoutASignInIsIgnored() = runBlocking {
-        store.completeWebSignIn("yard://admin/complete?code=abc&result=signed_in")
+        store.completeWebSignIn("$cb?code=abc&result=signed_in")
         assertEquals(0, server.requestCount)
         assertEquals(AdminStore.WebSignIn.Idle, store.webSignIn)
         assertNull(store.profile)
     }
 
-    @Test fun openStartsTheWebsiteSignIn() {
+    @Test fun adminLinkOpensTheSheetWithoutStartingTheSignIn() {
+        store.open(startSignIn = false)
+        assertTrue(store.showsSignIn)
+        assertFalse(store.startRequested)
+        assertEquals(AdminStore.WebSignIn.Idle, store.webSignIn)
+        assertFalse(store.hasPendingSignIn)
+        // The default is the link's: no auto-launch.
+        store.cancelWebSignIn()
         store.open()
+        assertFalse(store.startRequested)
+    }
+
+    @Test fun teamAccountButtonStartsTheWebsiteSignIn() {
+        store.open(startSignIn = true)
         assertTrue(store.showsSignIn)
         assertTrue(store.startRequested)
         val url = store.beginWebSignIn().toHttpUrl()
@@ -134,7 +232,7 @@ class AdminHandoffTest {
     @Test fun successExchangesOnceAndOpensAdmin() = runBlocking {
         val challenge = store.beginWebSignIn().toHttpUrl().queryParameter("challenge")!!
         server.enqueue(json("""{"status":"signed_in","actor":"admin","profile":{"id":"a1","name":"Ada","role":"owner","permissions":["support.manage"],"demo":false,"photoSrc":null}}"""))
-        store.completeWebSignIn("yard://admin/complete?code=the-code&result=signed_in")
+        store.completeWebSignIn("$cb?code=the-code&result=signed_in")
         val request = server.takeRequest()
         assertEquals("POST", request.method)
         assertEquals("/api/auth/admin/app-exchange", request.path)
@@ -147,32 +245,119 @@ class AdminHandoffTest {
         assertFalse(store.showsSignIn)
         assertEquals(AdminStore.WebSignIn.Idle, store.webSignIn)
         // The verifier was used up: a replayed link does nothing.
-        store.completeWebSignIn("yard://admin/complete?code=the-code&result=signed_in")
+        store.completeWebSignIn("$cb?code=the-code&result=signed_in")
         assertEquals(1, server.requestCount)
     }
 
-    @Test fun refusalShowsWordsWithoutCallingTheServer() = runBlocking {
+    @Test fun refusalShowsTheAppsWordsWithoutCallingTheServer() = runBlocking {
         store.beginWebSignIn()
-        store.completeWebSignIn("yard://admin/complete?result=not_allowed&message=This%20admin%20account%20can%E2%80%99t%20use%20the%20app.")
+        store.completeWebSignIn("$cb?result=not_allowed&message=Forged%20words")
         assertEquals(0, server.requestCount)
-        assertEquals(AdminStore.WebSignIn.Failed("This admin account can’t use the app."), store.webSignIn)
+        assertEquals(AdminStore.WebSignIn.Failed("This account can't use Yard Admin."), store.webSignIn)
         assertTrue(store.showsSignIn)
         assertNull(store.profile)
+    }
+
+    @Test fun callbackWithoutACodeLeavesTheVerifierUnspent() = runBlocking {
+        val challenge = store.beginWebSignIn().toHttpUrl().queryParameter("challenge")!!
+        // A forged (or real) refusal ends the flow on screen…
+        store.completeWebSignIn("$cb?result=expired")
+        assertEquals(AdminStore.WebSignIn.Failed("This sign-in took too long or was already used. Try again."), store.webSignIn)
+        store.completeWebSignIn("$cb")
+        store.completeWebSignIn("$cb?result=signed_in")
+        assertEquals(0, server.requestCount)
+        // …but the verifier is still there for the real sign-in finishing in the tab.
+        assertTrue(store.hasPendingSignIn)
+        server.enqueue(json("""{"status":"signed_in","actor":"admin","profile":$profileJson}"""))
+        store.completeWebSignIn("$cb?code=the-code&result=signed_in")
+        val body = server.takeRequest().body.readUtf8()
+        val verifier = Regex("\"verifier\":\"([^\"]+)\"").find(body)!!.groupValues[1]
+        assertEquals(challenge, AuthPkce.challenge(verifier))
+        assertEquals("a1", store.profile?.id)
+        // A code spends it.
+        assertFalse(store.hasPendingSignIn)
+    }
+
+    @Test fun signOutDeletesOnlyTheAdminCookieEvenWhenTheServerFails() = runBlocking {
+        signIn()
+        server.enqueue(json("""{"error":{"code":"server","message":"Down."}}""", 500))
+        store.signOut()
+        assertNull(store.profile)
+        assertFalse(store.showing)
+        assertEquals(listOf("yard_cart"), jar.all().map { it.name })
+    }
+
+    @Test fun signOutDeletesTheAdminCookieWhenOffline() = runBlocking {
+        signIn()
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
+        store.signOut()
+        assertNull(store.profile)
+        assertEquals(listOf("yard_cart"), jar.all().map { it.name })
+    }
+
+    @Test fun shopperSignOutSignsOutOfAdmin() = runBlocking {
+        signIn()
+        server.enqueue(json("{}")) // admin sign-out (the before-sign-out listener)
+        server.enqueue(json("{}")) // shopper sign-out
+        server.enqueue(json("{}")) // session refresh
+        session.signOut()
+        val adminSignOut = server.takeRequest()
+        assertTrue(adminSignOut.path!!, adminSignOut.path!!.endsWith("/api/auth/sign-out?actor=admin"))
+        assertNull(store.profile)
+        assertFalse(store.showing)
+        assertTrue(jar.all().none { it.name == "yard_a" })
+    }
+
+    @Test fun unauthorizedDeletesTheAdminCookie() = runBlocking {
+        signIn()
+        server.enqueue(json("""{"error":{"code":"unauthorized","message":"Sign in."}}""", 401))
+        val thrown = runCatching { store.queueCounts() }.exceptionOrNull()
+        assertTrue(thrown is AdminSignedOut)
+        assertNull(store.profile)
+        assertEquals(listOf("yard_cart"), jar.all().map { it.name })
+    }
+
+    @Test fun modelKeysFollowTheAdmin() = runBlocking {
+        assertEquals("admin-payouts@signed-out", adminModelKey("admin-payouts", store))
+        signIn()
+        assertEquals("admin-payouts@a1", adminModelKey("admin-payouts", store))
+    }
+
+    @Test fun adminIdsAreOnePathSegment() = runBlocking {
+        signIn()
+        server.enqueue(json("""{"brand":null}"""))
+        runCatching { store.foundingBrand("../users/x") }
+        assertEquals("/api/admin/founding-brands/..%2Fusers%2Fx", server.takeRequest().path)
     }
 
     @Test fun invalidCodeAsksToTryAgain() = runBlocking {
         store.beginWebSignIn()
         server.enqueue(json("""{"error":{"code":"invalid_code","message":"That sign-in code is invalid."}}""", 400))
-        store.completeWebSignIn("yard://admin/complete?code=old&result=signed_in")
+        store.completeWebSignIn("$cb?code=old&result=signed_in")
         assertEquals(AdminStore.WebSignIn.Failed("This sign-in took too long or was already used. Try again."), store.webSignIn)
         assertNull(store.profile)
         assertFalse(store.showing)
     }
 
+    @Test fun retiredSchemeAndOtherHostsFinishNothing() = runBlocking {
+        store.beginWebSignIn()
+        for (bad in listOf(
+            "yard://admin/complete?code=the-code&result=signed_in",
+            "yard://admin/complete?result=expired",
+            "https://evil.example/app/admin/complete?code=the-code&result=signed_in",
+            "http://${server.url("/").host}/app/admin/complete?code=the-code&result=signed_in",
+        )) {
+            store.completeWebSignIn(bad)
+        }
+        assertEquals(0, server.requestCount)
+        assertEquals(AdminStore.WebSignIn.Waiting, store.webSignIn)
+        assertTrue(store.hasPendingSignIn)
+    }
+
     @Test fun closingTheSheetForgetsTheSignIn() = runBlocking {
         store.beginWebSignIn()
         store.cancelWebSignIn()
-        store.completeWebSignIn("yard://admin/complete?code=c&result=signed_in")
+        store.completeWebSignIn("$cb?code=c&result=signed_in")
         assertEquals(0, server.requestCount)
         assertFalse(store.showsSignIn)
     }
