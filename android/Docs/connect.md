@@ -70,6 +70,9 @@ Code: `features/notifications/NotificationsRemotePush.kt` (+ `YardPushCenter` in
   `yard_acid`, title/body from the message, tag = `data.id` (a repeat replaces it). In the foreground
   `onMessageReceived` builds it (`YardPushMessage.from` → `YardPushNotifier`); in the background the
   system shows it using the manifest defaults (same channel, icon, colour).
+  Offers & picks (`data.kind == "offers"`) go to their own channel `offers` ("Offers & picks", low
+  importance) in the foreground. In the background the payload's `channel_id` decides: the server
+  should send `"channel_id": "offers"` for promos (today it sends `yard_updates` for every push).
 - **Tap**: opens `MainActivity` with `https://<site><data.url>` and `YardPushCenter.EXTRA_HREF`; a
   background tap arrives as the launcher intent with FCM extras (`google.message_id`, `url`). Either
   way `AppLinkRouting` → `YardPushCenter.handleTap(href)` → the existing routing (orders / inbox in
@@ -79,8 +82,8 @@ Code: `features/notifications/NotificationsRemotePush.kt` (+ `YardPushCenter` in
   carries FCM's `scope`/`link`/`brandId`. `MainActivity` hands either to `StudioStore.openLink`,
   which switches the brand session when the push names another brand, enters Studio and opens the
   screen (Docs/studio.md › Push and deep links). Only `yard://studio…` links are kept from the payload.
-- Permission (Android 13+): unchanged — the existing soft prompt after the first follow or a drop
-  reminder, and You › Notifications. No new prompt.
+- Permission (Android 13+): the soft prompt after the first follow, a drop reminder or a successful
+  order (the order confirmation's "Get delivery updates?"), and You › Notifications (Docs/notifications.md).
 
 Payload the website sends (FCM HTTP v1):
 ```json

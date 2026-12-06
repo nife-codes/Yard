@@ -94,13 +94,16 @@ enum ShopperNotificationKind: Sendable {
     case follow
     case wishlist
     case account
+    /// Offers & picks: the promotional items a shopper opted into (category "offers",
+    /// docs/APP.md › Offers & picks). Its own family, so it never reads as an order or a reply.
+    case offers
     case other
 
     init(category: String) {
         switch category {
         case "drop_update", "drops", "drop_live", "drop_performance":
             self = .drop
-        case "delivery_update", "delivery_complaint", "orders", "order_confirmed", "order_shipped",
+        case "delivery_update", "delivery_complaint", "orders", "order_update", "order_confirmed", "order_shipped",
              "order_delivered", "refund", "shipping_issue":
             self = .order
         case "new_message":
@@ -111,6 +114,8 @@ enum ShopperNotificationKind: Sendable {
             self = .wishlist
         case "account_status", "account", "report_update", "content_moderation":
             self = .account
+        case "offers":
+            self = .offers
         default:
             self = .other
         }
@@ -124,6 +129,7 @@ enum ShopperNotificationKind: Sendable {
         case .follow: return "person.badge.plus"
         case .wishlist: return "tag"
         case .account: return "person.crop.circle.badge.exclamationmark"
+        case .offers: return "sparkles"
         case .other: return "bell"
         }
     }
@@ -137,6 +143,7 @@ enum ShopperNotificationKind: Sendable {
         case .follow: return "Following"
         case .wishlist: return "Wishlist"
         case .account: return "Account"
+        case .offers: return "Offers & picks"
         case .other: return "Yard"
         }
     }

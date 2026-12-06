@@ -1,7 +1,9 @@
 package space.yardstore.app.features.notifications
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -20,6 +22,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -55,19 +60,26 @@ import kotlin.coroutines.cancellation.CancellationException
 import space.yardstore.app.app.AppTab
 import space.yardstore.app.app.LocalRouter
 import space.yardstore.app.app.Route
+import space.yardstore.app.core.networking.APIError
 import space.yardstore.app.core.stores.LocalFollowStore
 import space.yardstore.app.core.stores.LocalSessionStore
 import space.yardstore.app.designsystem.Spacing
 import space.yardstore.app.designsystem.YardDisplayText
 import space.yardstore.app.designsystem.YardFonts
 import space.yardstore.app.designsystem.YardPreview
+import space.yardstore.app.designsystem.components.LocalToastCenter
+import space.yardstore.app.designsystem.components.Toast
+import space.yardstore.app.designsystem.components.ToastCenter
 import space.yardstore.app.designsystem.components.YardButton
 import space.yardstore.app.designsystem.components.YardButtonStyle
 import space.yardstore.app.designsystem.components.YardSheet
 import space.yardstore.app.designsystem.yard
+import space.yardstore.app.features.you.YouOffersAPI
+import space.yardstore.app.features.you.YouOffersSource
 
 // Notifications on the device: permission (Android 13+ POST_NOTIFICATIONS), channels, the soft
-// "Never miss a drop" prompt, tap routing. Mirrors `NotificationsPush.swift`.
+// "Never miss a drop" / "Get delivery updates?" prompt, the one-time "Want offers & picks?" ask,
+// tap routing. Mirrors `NotificationsPush.swift`.
 //
 // Wiring (foundation, read-only for this package — the orchestrator adds these):
 //
@@ -86,15 +98,19 @@ enum class NotificationsAuthorization { NotDetermined, Denied, Authorized }
 
 /**
  * Asks for notification permission at good moments (never on launch): after the shopper's first
- * follow (automatic, via [YardPushNotifications]) and after they set a drop reminder
- * ([didSetDropReminder], for the Drops screen). For the You › Notifications screen: [status],
- * [rememberNotificationsPermissionRequest] and [openSystemSettings].
+ * follow (automatic, via [YardPushNotifications]), after they set a drop reminder
+ * ([didSetDropReminder], for the Drops screen) and after a successful order (`OrderConfirmationView`,
+ * [YardPushCenter.PrimingReason.Order]). Once notifications are allowed, the same sheet asks once
+ * ever about Offers & picks ([YardPushCenter.PrimingReason.Offers], after a follow that makes two or
+ * more). For the You › Notifications screen: [status], [rememberNotificationsPermissionRequest] and
+ * [openSystemSettings].
  */
 object NotificationsPermission {
     /**
      * The current status. Android 12 and lower have no runtime permission: notifications are on
      * unless the shopper turned them off in Settings, so it is never [NotificationsAuthorization.NotDetermined] there.
-     * Android 13+: [NotificationsAuthorization.NotDetermined] until the system prompt has been shown once by Yard.
+     * Android 13+: [NotificationsAuthorization.NotDetermined] until the system prompt has been shown once by Yard,
+     * or the shopper said no to one shown elsewhere (a drop reminder, live tracking: [deniedOnce]).
      */
     fun status(context: Context): NotificationsAuthorization {
         if (NotificationManagerCompat.from(context).areNotificationsEnabled()) {
@@ -106,11 +122,29 @@ object NotificationsPermission {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !YardPushCenter.prefs(context).getBoolean(YardPushCenter.REQUESTED_KEY, false)
+            !YardPushCenter.prefs(context).getBoolean(YardPushCenter.REQUESTED_KEY, false) &&
+            !deniedOnce(context)
         ) {
             return NotificationsAuthorization.NotDetermined
         }
         return NotificationsAuthorization.Denied
+    }
+
+    /**
+     * Android 13+: true after the shopper said no to the system prompt once (the system then offers
+     * a rationale), also when a screen other than the soft prompt showed it — those don't record
+     * [YardPushCenter.REQUESTED_KEY]. Needs an Activity context; false without one.
+     */
+    private fun deniedOnce(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        var current: Context? = context
+        while (current is ContextWrapper) {
+            if (current is Activity) {
+                return ActivityCompat.shouldShowRequestPermissionRationale(current, Manifest.permission.POST_NOTIFICATIONS)
+            }
+            current = current.baseContext
+        }
+        return false
     }
 
     /** True while the system prompt has never been shown. */
@@ -190,6 +224,11 @@ object YardNotificationChannels {
     const val WISHLIST = "wishlist"
     const val ACCOUNT = "account"
     const val GENERAL = "general"
+    /**
+     * Offers & picks: promotional pushes the shopper opted into (FCM `data.kind == "offers"`). Its own
+     * channel, quieter than orders, so promos can be silenced apart from order updates.
+     */
+    const val OFFERS = "offers"
     /** Remote pushes from the website (FCM `android.notification.channel_id`). */
     const val UPDATES = "yard_updates"
 
@@ -202,6 +241,11 @@ object YardNotificationChannels {
         Spec(FOLLOWING, "Brands you follow", "News and chart moves from the brands you follow.", NotificationManagerCompat.IMPORTANCE_DEFAULT),
         Spec(WISHLIST, "Wishlist", "Price drops and restocks on pieces you saved.", NotificationManagerCompat.IMPORTANCE_DEFAULT),
         Spec(ACCOUNT, "Account", "Updates about your Yard account.", NotificationManagerCompat.IMPORTANCE_DEFAULT),
+        Spec(
+            OFFERS, "Offers & picks",
+            "New from brands you follow, drops, price and stock alerts, weekly picks. At most 1 a day, only if you switched them on.",
+            NotificationManagerCompat.IMPORTANCE_LOW,
+        ),
         Spec(GENERAL, "Yard", "Everything else from Yard.", NotificationManagerCompat.IMPORTANCE_LOW),
         Spec(UPDATES, "Updates", "Order updates, replies from brands and drops, sent by Yard.", NotificationManagerCompat.IMPORTANCE_HIGH),
     )
@@ -225,6 +269,7 @@ object YardNotificationChannels {
         ShopperNotificationKind.Follow -> FOLLOWING
         ShopperNotificationKind.Wishlist -> WISHLIST
         ShopperNotificationKind.Account -> ACCOUNT
+        ShopperNotificationKind.Offers -> OFFERS
         ShopperNotificationKind.Other -> GENERAL
     }
 
@@ -246,12 +291,64 @@ object YardPushCenter {
     internal const val TOKEN_KEY = "yard.push.token"
     /** When the soft prompt was last dismissed with "Not now" (epoch seconds). */
     internal const val DECLINED_AT_KEY = "yard.push.softPromptDeclinedAt"
+    /** How long "Not now" keeps the soft prompt away: 7 days, in seconds. */
+    const val NOT_NOW_COOLDOWN_SECONDS: Long = 7 * 86_400
     /** Whether Yard has shown the Android 13+ system prompt (Android can't tell "never asked" from "denied"). */
     internal const val REQUESTED_KEY = "yard.push.permissionRequested"
+    /** When the one-time Offers & picks prompt was shown (epoch seconds). It is never shown again. */
+    internal const val OFFERS_ASKED_KEY = "yard.push.offersPromptAskedAt"
+    /** When the Offers & picks prompt was answered "Not now" (epoch seconds): offers stay off, never asked again. */
+    internal const val OFFERS_DECLINED_KEY = "yard.push.offersPromptDeclinedAt"
+    /**
+     * The Offers & picks prompt waits for a follow that leaves the shopper following this many brands
+     * (their second follow), so it never comes with the first session's first tap.
+     */
+    const val OFFERS_MIN_FOLLOWS = 2
 
     sealed interface PrimingReason {
         data object Follow : PrimingReason
         data class DropReminder(val dropName: String?) : PrimingReason
+        /** After a successful order (the order confirmation screen). */
+        data object Order : PrimingReason
+        /**
+         * The one-time Offers & picks opt-in. Notifications are already allowed: "Yes" switches
+         * `inApp.offers` on (`offersSource: "prompt"`), it never shows the system prompt.
+         */
+        data object Offers : PrimingReason
+
+        /** The soft prompt's headline for this moment. */
+        val title: String
+            get() = when (this) {
+                Follow -> "Never miss a drop"
+                is DropReminder -> "Get your reminder"
+                Order -> "Get delivery updates?"
+                Offers -> "Want offers & picks?"
+            }
+
+        /** The soft prompt's message for this moment. */
+        val message: String
+            get() = when (this) {
+                Follow ->
+                    "Turn on notifications for drops from the brands you follow, order updates and replies from brands."
+                is DropReminder ->
+                    if (!dropName.isNullOrEmpty()) {
+                        "Turn on notifications so we can tell you the moment $dropName drops, plus order updates and replies from brands."
+                    } else {
+                        "Turn on notifications so we can tell you the moment it drops, plus order updates and replies from brands."
+                    }
+                Order -> "We'll tell you when your order ships, when it's close, and when it arrives."
+                // The server's rules (src/server/promos/rules.ts), stated plainly: opt-in, 1 a day and
+                // 3 a week at most, quiet 22:00–08:00 Africa/Lagos, off again any time.
+                Offers ->
+                    "New from brands you follow, drops, price and stock alerts, weekly picks. At most 1 a day and 3 a week, never 10pm–8am Lagos time. Off unless you say yes; switch off any time in Settings."
+            }
+
+        /** The primary button. */
+        val acceptTitle: String
+            get() = when (this) {
+                Follow, is DropReminder, Order -> "Turn on notifications"
+                Offers -> "Yes, send them"
+            }
     }
 
     /** This install's FCM token (null until Firebase gives one, or without Firebase). */
@@ -336,21 +433,121 @@ object YardPushCenter {
      * shopper didn't say "Not now" in the last 7 days.
      */
     fun offerPermission(context: Context, reason: PrimingReason) {
-        if (!NotificationsPermission.canAsk(context)) return
         val declinedAt = prefs(context).getLong(DECLINED_AT_KEY, 0L)
         val now = System.currentTimeMillis() / 1000
-        if (declinedAt > 0 && now - declinedAt < 7 * 86_400) return
+        if (!shouldOffer(NotificationsPermission.status(context), declinedAt, now)) return
         primingReason = reason
     }
 
-    /** "Turn on": closes the soft prompt; the caller shows the system prompt. */
+    /**
+     * The soft prompt's rule, for every reason: only while the system prompt has never been shown
+     * (allowed or denied → never), and not within 7 days of "Not now". Times are epoch seconds;
+     * [declinedAtSeconds] is 0 when never declined.
+     */
+    fun shouldOffer(status: NotificationsAuthorization, declinedAtSeconds: Long, nowSeconds: Long): Boolean {
+        if (status != NotificationsAuthorization.NotDetermined) return false
+        if (declinedAtSeconds > 0 && nowSeconds - declinedAtSeconds < NOT_NOW_COOLDOWN_SECONDS) return false
+        return true
+    }
+
+    /**
+     * "Turn on" / "Yes": closes the soft prompt. The caller shows the system prompt, or for
+     * [PrimingReason.Offers] switches offers on ([acceptOffers]).
+     */
     fun acceptPriming() {
         primingReason = null
     }
 
+    /**
+     * "Not now" (or the sheet dismissed). Notifications: asked again after 7 days at the next moment.
+     * Offers & picks: the decline is recorded and it is never asked again.
+     */
     fun declinePriming(context: Context) {
+        val reason = primingReason
         primingReason = null
-        prefs(context).edit { putLong(DECLINED_AT_KEY, System.currentTimeMillis() / 1000) }
+        val now = System.currentTimeMillis() / 1000
+        if (reason == PrimingReason.Offers) {
+            prefs(context).edit { putLong(OFFERS_DECLINED_KEY, now) }
+            return
+        }
+        prefs(context).edit { putLong(DECLINED_AT_KEY, now) }
+    }
+
+    // Offers & picks prompt
+
+    /**
+     * The Offers & picks prompt's rule (pure): once ever, never while offers are already on, only after
+     * a follow that leaves [OFFERS_MIN_FOLLOWS] or more followed brands, and only when notifications
+     * are allowed. Never asked, or denied → nothing: that's the notifications prompt's job
+     * ([shouldOffer]), and a "no" there is final.
+     */
+    fun shouldOfferOffers(status: NotificationsAuthorization, followedCount: Int, alreadyAsked: Boolean, offersOn: Boolean): Boolean {
+        if (alreadyAsked || offersOn) return false
+        if (followedCount < OFFERS_MIN_FOLLOWS) return false
+        return status == NotificationsAuthorization.Authorized
+    }
+
+    /** True once this install has shown the Offers & picks prompt (or recorded a "Not now"). */
+    internal fun offersAsked(context: Context): Boolean {
+        val p = prefs(context)
+        return p.getLong(OFFERS_ASKED_KEY, 0L) > 0 || p.getLong(OFFERS_DECLINED_KEY, 0L) > 0
+    }
+
+    /** The server's `inApp.offers`, or null when it can't be read (offline, signed out). */
+    private suspend fun serverOffersOn(): Boolean? = try {
+        YouOffersAPI.preferences().inApp.offers == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * After a follow tap: asks once ever whether to switch on Offers & picks, when notifications are
+     * already allowed (the system prompt was answered yes, by the first follow's soft prompt or any
+     * other moment), the shopper now follows [followedCount] ≥ [OFFERS_MIN_FOLLOWS] brands, and offers
+     * are still off on the server ([offersOn]; on from Settings, the website or another phone →
+     * nothing to ask, and it is never asked). Offline or signed out: nothing happens and a later
+     * follow tries again. Call on the main thread.
+     */
+    suspend fun offerOffers(
+        context: Context,
+        followedCount: Int,
+        isSignedIn: Boolean,
+        offersOn: suspend () -> Boolean? = { serverOffersOn() },
+    ) {
+        if (!isSignedIn) return
+        val status = NotificationsPermission.status(context)
+        if (!shouldOfferOffers(status, followedCount, offersAsked(context), offersOn = false)) return
+        val on = offersOn() ?: return
+        val now = System.currentTimeMillis() / 1000
+        if (on) {
+            prefs(context).edit { putLong(OFFERS_ASKED_KEY, now) }
+            return
+        }
+        // Re-checked after the request: another follow may have asked in the meantime.
+        if (primingReason != null || !shouldOfferOffers(status, followedCount, offersAsked(context), on)) return
+        prefs(context).edit { putLong(OFFERS_ASKED_KEY, now) }
+        primingReason = PrimingReason.Offers
+    }
+
+    /**
+     * "Yes" on Offers & picks: `PATCH { inApp: { offers: true }, offersSource: "prompt" }`, then a toast
+     * saying how it went. [switchOn] is the request (tests replace it).
+     */
+    suspend fun acceptOffers(
+        toast: ToastCenter,
+        switchOn: suspend () -> Unit = { YouOffersAPI.set(true, YouOffersSource.Prompt) },
+    ) {
+        try {
+            switchOn()
+            toast.show("Offers & picks on. Switch them off any time in Settings.", Toast.Style.Success)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is APIError && e.isCancelled) return
+            toast.show("Offers & picks weren't switched on. Try again in Settings › Notifications.", Toast.Style.Error)
+        }
     }
 
     // Taps
@@ -380,7 +577,10 @@ fun YardPushNotifications() {
     val router = LocalRouter.current
     val follows = LocalFollowStore.current
     val session = LocalSessionStore.current
+    val toast = LocalToastCenter.current
     val center = YardPushCenter
+    // Outlives the prompt sheet: "Yes" on Offers & picks saves after the sheet has gone.
+    val hostScope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -407,6 +607,9 @@ fun YardPushNotifications() {
             if (old == null || !old.hasLoaded || old.isLoading || current.isLoading) return@collect
             if (current.ids.size == old.ids.size + 1 && current.ids.containsAll(old.ids)) {
                 center.offerPermission(context, YardPushCenter.PrimingReason.Follow)
+                // Notifications already allowed: the one-time Offers & picks ask (two or more
+                // follows). The two never both show: one needs "never asked", the other "allowed".
+                launch { center.offerOffers(context, current.ids.size, session.isSignedIn) }
             }
         }
     }
@@ -444,7 +647,11 @@ fun YardPushNotifications() {
                 onAccept = {
                     close {
                         center.acceptPriming()
-                        requestPermission()
+                        if (reason == YardPushCenter.PrimingReason.Offers) {
+                            hostScope.launch { center.acceptOffers(toast) }
+                        } else {
+                            requestPermission()
+                        }
                     }
                 },
                 onDecline = { close { center.declinePriming(context) } },
@@ -458,8 +665,9 @@ fun YardPushNotifications() {
 // region Soft prompt
 
 /**
- * "Never miss a drop" — shown right after the first follow or a drop reminder, before the system
- * prompt, so the one-time system dialog appears when it makes sense.
+ * "Never miss a drop" / "Get delivery updates?" — shown right after the first follow, a drop
+ * reminder or a successful order, before the system prompt, so the one-time system dialog appears
+ * when it makes sense. Also the one-time "Want offers & picks?" ask ([YardPushCenter.PrimingReason.Offers]).
  */
 @Composable
 private fun NotificationsPrimingSheet(
@@ -467,20 +675,9 @@ private fun NotificationsPrimingSheet(
     onAccept: () -> Unit,
     onDecline: () -> Unit,
 ) {
-    val title = when (reason) {
-        YardPushCenter.PrimingReason.Follow -> "Never miss a drop"
-        is YardPushCenter.PrimingReason.DropReminder -> "Get your reminder"
-    }
-    val message = when (reason) {
-        YardPushCenter.PrimingReason.Follow ->
-            "Turn on notifications for drops from the brands you follow, order updates and replies from brands."
-        is YardPushCenter.PrimingReason.DropReminder ->
-            if (!reason.dropName.isNullOrEmpty()) {
-                "Turn on notifications so we can tell you the moment ${reason.dropName} drops, plus order updates and replies from brands."
-            } else {
-                "Turn on notifications so we can tell you the moment it drops, plus order updates and replies from brands."
-            }
-    }
+    val title = reason.title
+    val message = reason.message
+    val isOffers = reason == YardPushCenter.PrimingReason.Offers
 
     Column(
         Modifier
@@ -497,7 +694,12 @@ private fun NotificationsPrimingSheet(
                 .background(Color.yard.acid, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Outlined.NotificationsActive, contentDescription = null, tint = Color.yard.onAcid, modifier = Modifier.size(32.dp))
+            Icon(
+                if (isOffers) Icons.Outlined.AutoAwesome else Icons.Outlined.NotificationsActive,
+                contentDescription = null,
+                tint = Color.yard.onAcid,
+                modifier = Modifier.size(32.dp),
+            )
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
             YardDisplayText(title, size = 34.sp, color = Color.yard.ink, textAlign = TextAlign.Center)
@@ -505,7 +707,12 @@ private fun NotificationsPrimingSheet(
         }
         Spacer(Modifier.height(Spacing.s))
         Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
-            YardButton("Turn on notifications", icon = Icons.Outlined.Notifications, style = YardButtonStyle.Primary, onClick = onAccept)
+            YardButton(
+                reason.acceptTitle,
+                icon = if (isOffers) Icons.Outlined.Check else Icons.Outlined.Notifications,
+                style = YardButtonStyle.Primary,
+                onClick = onAccept,
+            )
             YardButton("Not now", style = YardButtonStyle.Ghost, onClick = onDecline)
         }
     }
@@ -521,6 +728,24 @@ private fun PrimingDarkPreview() = YardPreview(darkTheme = true) {
 @Composable
 private fun PrimingLightPreview() = YardPreview(darkTheme = false) {
     NotificationsPrimingSheet(reason = YardPushCenter.PrimingReason.DropReminder("Night Shift"), onAccept = {}, onDecline = {})
+}
+
+@Preview(name = "Push soft prompt, order — dark")
+@Composable
+private fun PrimingOrderDarkPreview() = YardPreview(darkTheme = true) {
+    NotificationsPrimingSheet(reason = YardPushCenter.PrimingReason.Order, onAccept = {}, onDecline = {})
+}
+
+@Preview(name = "Offers & picks prompt — dark")
+@Composable
+private fun PrimingOffersDarkPreview() = YardPreview(darkTheme = true) {
+    NotificationsPrimingSheet(reason = YardPushCenter.PrimingReason.Offers, onAccept = {}, onDecline = {})
+}
+
+@Preview(name = "Offers & picks prompt — light")
+@Composable
+private fun PrimingOffersLightPreview() = YardPreview(darkTheme = false) {
+    NotificationsPrimingSheet(reason = YardPushCenter.PrimingReason.Offers, onAccept = {}, onDecline = {})
 }
 
 // endregion

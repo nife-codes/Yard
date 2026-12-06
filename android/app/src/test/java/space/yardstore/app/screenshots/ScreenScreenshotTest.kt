@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
@@ -17,11 +18,14 @@ import space.yardstore.app.designsystem.components.YardSheet
 import space.yardstore.app.designsystem.components.BackAction
 import space.yardstore.app.designsystem.components.LocalBackAction
 import space.yardstore.app.features.you.LegalView
+import space.yardstore.app.features.you.NotificationSettingsView
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.ParameterizedRobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import android.Manifest
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import space.yardstore.app.app.AppContainer
@@ -51,12 +55,15 @@ import space.yardstore.app.features.charts.ChartsView
 import space.yardstore.app.features.drops.DropDetailViewModel
 import space.yardstore.app.features.drops.DropsPreviewFixtures
 import space.yardstore.app.features.drops.DropsViewModel
+import space.yardstore.app.features.home.HomeSeenStore
 import space.yardstore.app.features.home.HomeView
 import space.yardstore.app.features.inbox.InboxThreadPreviewData
 import space.yardstore.app.features.inbox.InboxThreadScreen
 import space.yardstore.app.features.inbox.InboxView
 import space.yardstore.app.features.notifications.NotificationsViewModel
 import space.yardstore.app.features.notifications.ShopperNotification
+import space.yardstore.app.features.notifications.YardPushCenter
+import space.yardstore.app.features.notifications.YardPushNotifications
 import space.yardstore.app.features.orders.OrderConfirmationModel
 import space.yardstore.app.features.orders.OrderConfirmationScreen
 import space.yardstore.app.features.orders.OrderDetailModel
@@ -104,6 +111,11 @@ import space.yardstore.app.features.admin.AdminTab
 import space.yardstore.app.features.studio.LocalStudioHomePreview
 import space.yardstore.app.features.studio.StudioHomeModel
 import space.yardstore.app.features.studio.QuickAddStep
+import space.yardstore.app.features.studio.PayoutAccountStep
+import space.yardstore.app.features.studio.PayoutLookupState
+import space.yardstore.app.features.studio.StudioPayoutAccountModel
+import space.yardstore.app.features.studio.StudioPayoutAccountPreviewData
+import space.yardstore.app.features.studio.StudioPayoutAccountScreen
 import space.yardstore.app.features.studio.StudioLink
 import space.yardstore.app.features.studio.StudioNav
 import space.yardstore.app.features.studio.StudioQuickAddModel
@@ -170,6 +182,9 @@ object ScreenshotHarness {
             else -> FakeYardBackend.StudioDashboardMode.Normal
         }
         AdminFixtures.variant = AdminFixtures.variantFor(screen)
+        // Home's seen record lives as long as the test process: start every screen without one, so
+        // Home's order doesn't depend on which screen ran before.
+        HomeSeenStore.shared.clear()
         val server = FakeYardBackend.start(context)
         FakeImages.install(context)
         try {
@@ -187,6 +202,8 @@ object ScreenshotHarness {
             server.shutdown()
             FakeYardBackend.dashboardMode = FakeYardBackend.StudioDashboardMode.Normal
             AdminFixtures.variant = AdminFixtures.Variant.OwnerDaily
+            // The push center is process-wide: never leave a soft prompt up for the next screen.
+            YardPushCenter.acceptPriming()
         }
     }
 }
@@ -196,7 +213,8 @@ object ScreenshotHarness {
 object YardScreens {
     val phone: List<String> by lazy { listOf(
         "home", "product", "brand", "brands", "shop", "categories", "drops", "drop-detail", "bag", "checkout",
-        "order-confirmation", "order-detail", "orders", "inbox", "conversation", "you", "you-photo", "settings", "charts",
+        "order-confirmation", "order-confirmation-prompt", "order-detail", "orders", "inbox", "conversation", "you", "you-photo", "settings", "charts",
+        "notification-settings", "offers-prompt",
         "settings-details", "settings-details-nophoto", "settings-photo-uploading", "settings-photo-failed",
         "settings-photo-failed-first", "photo-crop",
         "search", "search-typing", "saved", "sign-in", "welcome", "notifications", "around", "around-list",
@@ -213,10 +231,12 @@ object YardScreens {
     val studio = listOf(
         "role-selection", "role-interests",
         "sell-name", "sell-presence", "sell-category", "sell-location", "sell-review", "sell-success",
+        "sell-skip", "sell-review-missing",
         "you-pending", "you-studio",
         "studio-home", "studio-home-loading", "studio-home-new", "studio-orders", "studio-order-detail",
         "studio-add-photos", "studio-add-name", "studio-add-price", "studio-add-options", "studio-add-review", "studio-add-success",
         "studio-products", "studio-product-detail", "studio-me", "studio-payouts", "studio-inbox", "studio-thread",
+        "studio-payout-bank", "studio-payout-checking", "studio-payout-confirmed", "studio-payout-failed", "studio-payout-name",
     )
 
     /** Admin mode inside Studio (features/admin): Home, onboarding, payouts and the queues. */
@@ -235,7 +255,7 @@ object YardScreens {
     val tablet = listOf("root", "home", "product", "brand", "shop", "drops", "inbox", "orders", "order-detail", "checkout", "sign-in", "charts", "terms", "sign-in-sheet", "admin-home", "studio-home")
 
     /** Screens drawn in a dialog window (sheets). */
-    val windowed = setOf("sign-in-sheet", "admin-sign-in-sheet")
+    val windowed = setOf("sign-in-sheet", "admin-sign-in-sheet", "order-confirmation-prompt", "offers-prompt")
 
     private const val F = "space.yardstore.app.features"
 
@@ -277,6 +297,28 @@ object YardScreens {
             }
             "checkout" -> CheckoutView(remember { Reflect.call("$F.bag.CheckoutViewKt", "checkoutPreviewModel") as CheckoutModel })
             "order-confirmation" -> OrderConfirmationScreen("co_1", remember { OrderConfirmationModel(OrderPreviewData.checkout, OrderPreviewData.summaries) }, isPreview = true)
+            // A confirmed order with "Get delivery updates?" up: the root's soft-prompt host showing the
+            // order moment (the screen itself offers it 1.5 s after "Order confirmed", outside previews).
+            "order-confirmation-prompt" -> {
+                OrderConfirmationScreen("co_1", remember { OrderConfirmationModel(OrderPreviewData.checkout, OrderPreviewData.summaries) }, isPreview = true)
+                val context = LocalContext.current
+                LaunchedEffect(Unit) { YardPushCenter.offerPermission(context, YardPushCenter.PrimingReason.Order) }
+                YardPushNotifications()
+            }
+            // You › Settings › Notifications against the fake backend: the "From Yard" group with the
+            // Offers & picks switch, off by default.
+            "notification-settings" -> NotificationSettingsView()
+            // The one-time "Want offers & picks?" ask, as the root's soft-prompt host shows it after a
+            // second follow once notifications are allowed (the server says offers are still off).
+            "offers-prompt" -> {
+                NotificationSettingsView()
+                val context = LocalContext.current
+                LaunchedEffect(Unit) {
+                    shadowOf(context.applicationContext as Application).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+                    YardPushCenter.offerOffers(context, followedCount = 2, isSignedIn = true) { false }
+                }
+                YardPushNotifications()
+            }
             "order-detail" -> OrderDetailScreen("or_1", remember { OrderDetailModel(OrderPreviewData.detail, brandCity = "Lagos") }, isPreview = true)
             "orders" -> OrdersListScreen(remember { OrdersListModel(OrderPreviewData.summaries) }, isPreview = true)
             "inbox" -> InboxView()
@@ -355,6 +397,19 @@ object YardScreens {
             "sell-location" -> SellApplicationScreen(remember { SellApplicationModel.preview(SellStep.Location, StudioFixtures.categories) }, {}, {})
             "sell-review" -> SellApplicationScreen(remember { SellApplicationModel.preview(SellStep.Review, StudioFixtures.categories) }, {}, {})
             "sell-success" -> SellApplicationScreen(remember { SellApplicationModel.previewDone(StudioFixtures.categories) }, {}, {})
+            // Skip now, finish later: Skip from the name lands on an empty Instagram / website step (Skip beside Continue).
+            "sell-skip" -> SellApplicationScreen(remember { SellApplicationModel.preview(SellStep.Name, StudioFixtures.categories).also { it.skip() } }, {}, {})
+            // The review with a wrong handle (Check this / Fix), skipped category and city (Missing / Add), the slider locked.
+            "sell-review-missing" -> SellApplicationScreen(
+                remember {
+                    SellApplicationModel.preview(SellStep.Review, StudioFixtures.categories).also { m ->
+                        m.instagram = "kachi studio"
+                        m.selected.clear()
+                        m.city = ""
+                    }
+                },
+                {}, {},
+            )
             "you-pending", "you-studio" -> StudioHarness(enter = false) { YouView() }
             "studio-home", "studio-home-new" -> StudioHarness(enter = true) { StudioRootView() }
             // Home before its dashboard arrives: the hero stays, tiles and rows as skeletons.
@@ -384,6 +439,28 @@ object YardScreens {
                 }
                 CompositionLocalProvider(LocalStudioNav provides remember { StudioNav() }) {
                     StudioQuickAddScreen(model, onClose = {})
+                }
+            }
+            "studio-payout-bank", "studio-payout-checking", "studio-payout-confirmed", "studio-payout-failed", "studio-payout-name" -> StudioHarness(enter = true) {
+                val data = StudioPayoutAccountPreviewData
+                val model = remember {
+                    when (screen) {
+                        "studio-payout-bank" -> StudioPayoutAccountModel.preview(PayoutAccountStep.Bank, data.banks, current = StudioFixtures.payouts.account)
+                        "studio-payout-checking" -> StudioPayoutAccountModel.preview(
+                            PayoutAccountStep.Number, data.banks, bank = data.gtbank, number = "0123456789", lookup = PayoutLookupState.Checking("GTBank"),
+                        )
+                        "studio-payout-failed" -> StudioPayoutAccountModel.preview(
+                            PayoutAccountStep.Number, data.banks, bank = data.gtbank, number = "0123456780",
+                            lookup = PayoutLookupState.Failed("We couldn't find this account at GTBank. Check the number.", canRetry = false),
+                        )
+                        "studio-payout-name" -> StudioPayoutAccountModel.preview(
+                            PayoutAccountStep.Number, data.banks, bank = data.gtbank, number = "0123456789", lookupEnabled = false, typedName = "Ada Obi",
+                        )
+                        else -> data.confirmedModel()
+                    }
+                }
+                CompositionLocalProvider(LocalStudioNav provides remember { StudioNav() }) {
+                    StudioPayoutAccountScreen(model, onClose = {}, onSaved = {})
                 }
             }
             "suggestions-accept-all" -> StudioHarness(enter = true) { StudioRootView(remember { StudioNav().also { it.show(StudioLink.Suggestions(focusAcceptAll = true)) } }) }
