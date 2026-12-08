@@ -38,6 +38,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.outlined.AttachMoney
 import androidx.compose.material.icons.outlined.Delete
@@ -466,7 +468,7 @@ internal fun CheckoutAddressSection(model: CheckoutModel, locateState: LocateSta
 }
 
 @Composable
-private fun CheckoutShippingSection(model: CheckoutModel, cart: Cart, onRemoveBrand: (CartGroup) -> Unit) {
+internal fun CheckoutShippingSection(model: CheckoutModel, cart: Cart, onRemoveBrand: (CartGroup) -> Unit) {
     val scope = rememberCoroutineScope()
     CheckoutSection(
         title = "Shipping",
@@ -482,13 +484,13 @@ private fun CheckoutShippingSection(model: CheckoutModel, cart: Cart, onRemoveBr
                 }
             }
         }
-        cart.groups.forEach { group ->
+        val brandBlock: @Composable (CartGroup) -> Unit = { group ->
             androidx.compose.runtime.key(group.brandId) {
                 CheckoutBrandShipping(
                     brandName = model.brandName(group),
                     lines = cart.lines(group),
                     quote = model.quote(group.brandId),
-                    selected = model.choices[group.brandId],
+                    selected = model.choiceKey(group.brandId),
                     isLoading = model.quotes.isLoading,
                     countryName = model.countryInfo.name,
                     gapMessage = model.brandGapMessage(model.brandName(group)),
@@ -497,6 +499,144 @@ private fun CheckoutShippingSection(model: CheckoutModel, cart: Cart, onRemoveBr
                     onRetry = { scope.launch { model.loadCourierQuotes() } },
                     onRemove = { onRemoveBrand(group) },
                 )
+            }
+        }
+        if (cart.groups.size > 1) {
+            val plan = model.deliveryBrands
+            CheckoutOrderDelivery(model, plan, cart.currency)
+            CheckoutParcelsSummary(DeliveryPlan.parcels(plan))
+            CheckoutPerBrandLink(open = model.perBrandOpen, pickup = DeliveryPlan.offersPickup(plan)) { model.perBrandOpen = !model.perBrandOpen }
+            cart.groups.forEach { group ->
+                if (model.perBrandOpen || model.deliveryNeedsAttention(group.brandId)) brandBlock(group)
+            }
+        } else {
+            cart.groups.forEach { brandBlock(it) }
+        }
+    }
+}
+
+/**
+ * One delivery choice for the whole order (2+ brands): Standard, Express when it differs, and "Custom"
+ * once the shopper chose per brand ([DeliveryPlan]).
+ */
+@Composable
+private fun CheckoutOrderDelivery(model: CheckoutModel, plan: List<DeliveryPlan.Brand>, currency: String) {
+    val selection = DeliveryPlan.selection(plan)
+    val standard = DeliveryPlan.quote(DeliveryPlan.Preference.Cheapest, plan)
+    val afterAddress = model.shippingAfterAddress
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+        CheckoutOptionRow(
+            title = "Standard",
+            detail = standard.arrival ?: "Arrival shown once priced",
+            isSelected = selection == DeliveryPlan.Selection.Standard,
+            trailing = { CheckoutOrderPrice(standard.totalMinor, currency, afterAddress) },
+        ) { model.chooseOrderDelivery(DeliveryPlan.Preference.Cheapest) }
+        if (DeliveryPlan.offersExpress(plan)) {
+            val express = DeliveryPlan.quote(DeliveryPlan.Preference.Fastest, plan)
+            CheckoutOptionRow(
+                title = "Express",
+                detail = DeliveryPlan.expressDetail(plan) ?: express.arrival ?: "Arrival shown once priced",
+                isSelected = selection == DeliveryPlan.Selection.Express,
+                trailing = { CheckoutOrderPrice(express.totalMinor, currency, afterAddress) },
+            ) { model.chooseOrderDelivery(DeliveryPlan.Preference.Fastest) }
+            DeliveryPlan.standardOnlyNote(plan)?.let {
+                Text(it, style = YardFonts.caption, color = Color.yard.ink3, modifier = Modifier.padding(start = Spacing.xs))
+            }
+        }
+        if (selection == DeliveryPlan.Selection.Custom) {
+            val custom = DeliveryPlan.current(plan)
+            CheckoutOptionRow(
+                title = "Custom",
+                detail = custom.arrival ?: "Chosen per brand",
+                isSelected = true,
+                trailing = { CheckoutOrderPrice(custom.totalMinor, currency, afterAddress) },
+            ) { model.perBrandOpen = true }
+        }
+    }
+}
+
+/** An order-level delivery total: the price, "Free", "After your address" (a courier still pricing) or "—". */
+@Composable
+private fun CheckoutOrderPrice(minor: Int?, currency: String, afterAddress: Boolean) {
+    when {
+        minor == 0 -> Text("Free", style = YardFonts.bodyEmphasis, color = Color.yard.success)
+        minor != null -> PriceText(minor = minor, currency = currency, style = YardFonts.bodyEmphasis)
+        afterAddress -> Text("After your address", style = YardFonts.callout, color = Color.yard.ink2)
+        else -> Text("—", style = YardFonts.bodyEmphasis, color = Color.yard.ink3)
+    }
+}
+
+/** "Choose per brand" opens each brand's own options inline (collapsed by default). */
+@Composable
+private fun CheckoutPerBrandLink(open: Boolean, pickup: Boolean, onToggle: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(Radius.small))
+            .pressableClick { onToggle() }
+            .semantics { selected = open },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
+        Text(
+            if (pickup) "Choose per brand (store pickup available)" else "Choose per brand",
+            style = YardFonts.callout.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+            color = Color.yard.ink,
+        )
+        Icon(
+            if (open) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = null,
+            tint = Color.yard.ink2,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+/**
+ * "Your parcels" under the order's delivery choice (2+ brands): each brand in arrival order with its chosen
+ * option's arrival, price and courier, "arrives first" / "arrives last". Read-only.
+ */
+@Composable
+fun CheckoutParcelsSummary(rows: List<DeliveryPlan.Row>) {
+    Column(Modifier.animateContentSize(), verticalArrangement = Arrangement.spacedBy(Spacing.m)) {
+        Text("Your parcels", style = YardFonts.headline, color = Color.yard.ink, modifier = Modifier.padding(top = Spacing.xs))
+        rows.forEach { row ->
+            androidx.compose.runtime.key(row.brandId) {
+                Row(
+                    Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(row.name, style = YardFonts.callout.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = Color.yard.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        row.from?.let { Text(it, style = YardFonts.caption, color = Color.yard.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        row.option?.let { o -> o.viaText?.let { CourierVia(it, o.courier?.image) } }
+                    }
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(row.words, style = YardFonts.callout, color = if (row.isPending) Color.yard.ink3 else Color.yard.ink)
+                        row.option?.let { option ->
+                            if (option.free) {
+                                Text("Free", style = YardFonts.captionEmphasis, color = Color.yard.success)
+                            } else {
+                                PriceText(minor = option.priceMinor, currency = option.currency, style = YardFonts.caption, color = Color.yard.ink2)
+                            }
+                        }
+                        row.mark?.let { mark ->
+                            val first = mark == DeliveryPlan.Mark.First
+                            Box(
+                                Modifier
+                                    .heightIn(min = 22.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (first) Color.yard.acid else Color.yard.surface2)
+                                    .padding(horizontal = Spacing.s),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(mark.text, style = YardFonts.captionEmphasis, color = if (first) Color.yard.onAcid else Color.yard.ink2)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1118,6 +1258,66 @@ private fun checkoutPreviewModel(): CheckoutModel {
     ))
     return CheckoutModel(quotes = quotes).also { it.name = "Ada Obi" }
 }
+
+/** A quote's `brand` as GET /api/cart sends it (ShippingBrandDto, origin city included). */
+private fun previewBrand(name: String, originCity: String) = kotlinx.serialization.json.buildJsonObject {
+    put("name", kotlinx.serialization.json.JsonPrimitive(name))
+    put("originCity", kotlinx.serialization.json.JsonPrimitive(originCity))
+    put("originCountry", kotlinx.serialization.json.JsonPrimitive("NG"))
+}
+
+/** Three brands, each its own parcel (DeliveryPlan: one delivery choice and "Your parcels"). Also the screenshot fixture. */
+internal fun checkoutThreeBrandsPreviewModel(): CheckoutModel {
+    fun line(v: String, brand: String, brandName: String, title: String, minor: Int) =
+        CartLine(variantId = v, productId = "p$v", brandId = brand, title = title, variantLabel = "Size M", qty = 1, available = 3, unitMinor = minor, lineMinor = minor, brandName = brandName)
+    val lines = listOf(
+        line("v1", "b1", "Acme Studio", "Boxy heavyweight tee", 2_280_000),
+        line("v2", "b1", "Acme Studio", "Cargo pant", 4_560_000),
+        line("v3", "b2", "Lagos Static", "Overshirt", 3_900_000),
+        line("v4", "b3", "Kente House", "Woven tote", 1_850_000),
+    )
+    val cart = Cart(
+        id = "cart_preview_3",
+        currency = "NGN",
+        itemCount = 4,
+        subtotalMinor = lines.sumOf { it.lineMinor },
+        lines = lines,
+        groups = listOf(
+            CartGroup(brandId = "b1", variantIds = listOf("v1", "v2"), subtotalMinor = 6_840_000),
+            CartGroup(brandId = "b2", variantIds = listOf("v3"), subtotalMinor = 3_900_000),
+            CartGroup(brandId = "b3", variantIds = listOf("v4"), subtotalMinor = 1_850_000),
+        ),
+        destination = Cart.Destination(country = "NG", city = "Lagos"),
+    )
+    fun option(service: String, label: String, minor: Int, from: String, to: String, courier: String? = null) =
+        BagQuoteOption(
+            service = service, label = label, available = true, priceMinor = minor, currency = "NGN", free = minor == 0, estimate = BagEstimate(from, to),
+            key = courier?.let { "c:${it.lowercase().substringBefore(' ')}:$service" }, courier = courier?.let { BagCourierInfo(name = it) },
+        )
+    val quotes = BagQuoteLoader.preview(cart, listOf(
+        BagGroupQuote(brandId = "b1", brandName = "Acme Studio", brand = previewBrand("Acme Studio", "Lagos"), options = listOf(
+            option("standard", "Standard", 450_000, "2026-12-10", "2026-12-12"),
+            option("express", "Express", 900_000, "2026-12-09", "2026-12-10"),
+            option("pickup", "Acme Studio, Yaba", 0, "2026-12-09", "2026-12-09"),
+        )),
+        BagGroupQuote(brandId = "b2", brandName = "Lagos Static", brand = previewBrand("Lagos Static", "Abuja"), options = listOf(
+            option("standard", "Standard", 320_000, "2026-12-11", "2026-12-14", courier = "GIG Logistics"),
+            option("express", "Express", 550_000, "2026-12-10", "2026-12-11", courier = "Kwik"),
+        )),
+        BagGroupQuote(brandId = "b3", brandName = "Kente House", options = listOf(
+            option("standard", "Standard", 280_000, "2026-12-15", "2026-12-18"),
+        )),
+    ))
+    return CheckoutModel(quotes = quotes).also { it.name = "Ada Obi" }
+}
+
+@Preview(name = "Checkout, 3 brands — dark", heightDp = 1800)
+@Composable
+private fun CheckoutThreeBrandsDark() = YardPreview(darkTheme = true) { CheckoutView(remember { checkoutThreeBrandsPreviewModel() }) }
+
+@Preview(name = "Checkout, 3 brands — light", heightDp = 1800)
+@Composable
+private fun CheckoutThreeBrandsLight() = YardPreview(darkTheme = false) { CheckoutView(remember { checkoutThreeBrandsPreviewModel() }) }
 
 @Preview(name = "CheckoutView — dark", heightDp = 1800)
 @Composable

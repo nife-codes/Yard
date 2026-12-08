@@ -47,6 +47,16 @@ address), `POST /api/checkout` (`shipping[]` = `{ brandId, service, option? }`),
   Pay, address change, no price → pickup, blocked, request failure → retry, no courier brand never asks, delivery
   option changed → re-quote), `CourierOptionMappingTest` (titles, via line, ETA fallback, the placed choice).
 
+## Multi-brand delivery (as iOS, see `ios/Docs/bag.md`)
+
+`DeliveryPlan.kt` (pure; `DeliveryPlanTest`) mirrors `DeliveryPlan.swift`: for 2+ brands one order-level choice
+(`CheckoutOrderDelivery`: Standard / Express / Custom rows; Express's subtitle from `expressDetail`), **Your parcels** (`CheckoutParcelsSummary`) and a
+collapsed **Choose per brand** link (`CheckoutPerBrandLink`) opening the per-brand blocks inline. Model: `orderDelivery`
+(Standard by default), `chooseOrderDelivery()`, `choiceKey()`, `perBrandOpen`, `deliveryBrands`,
+`deliveryNeedsAttention()`. "from Lagos" = the quote's `brand.originCity` (`BagGroupQuote.originCity`; `brand` is kept
+as raw JSON so an odd value never fails the cart). Screenshots: `CheckoutDeliveryScreenshotTest` →
+`build/outputs/roborazzi/checkout-3-brands[-express|-per-brand]-<dark|light>.png` (fixture `checkoutThreeBrandsPreviewModel()`).
+
 ## Differences from iOS
 
 - **Hosted payment**: `payment.authorizationUrl` opens in a Custom Tab (`WebPages.open`). Custom Tabs have no

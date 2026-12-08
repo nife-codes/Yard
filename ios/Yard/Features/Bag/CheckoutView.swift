@@ -278,26 +278,124 @@ struct CheckoutView: View {
                     }
                 }
             }
-            ForEach(cart.groups) { group in
-                CheckoutBrandShipping(
-                    brandName: model.brandName(for: group),
-                    lines: cart.lines(in: group),
-                    quote: model.quote(for: group.brandId),
-                    selected: model.choices[group.brandId],
-                    isLoading: model.quotes.isLoading,
-                    countryName: model.countryInfo.name,
-                    gapMessage: model.brandGapMessage(model.brandName(for: group)),
-                    courier: model.courierState(for: group.brandId),
-                    onSelect: { key in
-                        withAnimation(Motion.snappy) { model.choices[group.brandId] = key }
-                    },
-                    onRetry: {
-                        Task { @MainActor in await model.loadCourierQuotes() }
-                    },
-                    onRemove: { removeBrand(group, in: cart) }
-                )
+            if cart.groups.count > 1 {
+                let plan = model.deliveryBrands
+                orderDeliveryOptions(plan, currency: cart.currency)
+                CheckoutParcelsSummary(rows: DeliveryPlan.parcels(plan))
+                perBrandLink(plan)
+                ForEach(cart.groups) { group in
+                    if model.perBrandOpen || model.deliveryNeedsAttention(group.brandId) {
+                        brandShipping(group, in: cart)
+                    }
+                }
+            } else {
+                ForEach(cart.groups) { group in
+                    brandShipping(group, in: cart)
+                }
             }
         }
+    }
+
+    private func brandShipping(_ group: CartGroup, in cart: Cart) -> some View {
+        CheckoutBrandShipping(
+            brandName: model.brandName(for: group),
+            lines: cart.lines(in: group),
+            quote: model.quote(for: group.brandId),
+            selected: model.choiceKey(for: group.brandId),
+            isLoading: model.quotes.isLoading,
+            countryName: model.countryInfo.name,
+            gapMessage: model.brandGapMessage(model.brandName(for: group)),
+            courier: model.courierState(for: group.brandId),
+            onSelect: { key in
+                withAnimation(Motion.snappy) { model.choose(key, for: group.brandId) }
+            },
+            onRetry: {
+                Task { @MainActor in await model.loadCourierQuotes() }
+            },
+            onRemove: { removeBrand(group, in: cart) }
+        )
+    }
+
+    /// One delivery choice for the whole order (2+ brands): Standard, Express when it differs, and
+    /// "Custom" once the shopper chose per brand.
+    @ViewBuilder
+    private func orderDeliveryOptions(_ plan: [DeliveryPlan.Brand], currency: String) -> some View {
+        let selection = DeliveryPlan.selection(plan)
+        let standard = DeliveryPlan.quote(.cheapest, brands: plan)
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            CheckoutOptionRow(
+                title: "Standard",
+                detail: standard.arrival ?? "Arrival shown once priced",
+                isSelected: selection == .standard,
+                trailing: AnyView(orderPrice(standard.totalMinor, currency: currency))
+            ) {
+                withAnimation(Motion.snappy) { model.chooseOrderDelivery(.cheapest) }
+            }
+            if DeliveryPlan.offersExpress(plan) {
+                let express = DeliveryPlan.quote(.fastest, brands: plan)
+                CheckoutOptionRow(
+                    title: "Express",
+                    detail: DeliveryPlan.expressDetail(plan) ?? express.arrival ?? "Arrival shown once priced",
+                    isSelected: selection == .express,
+                    trailing: AnyView(orderPrice(express.totalMinor, currency: currency))
+                ) {
+                    withAnimation(Motion.snappy) { model.chooseOrderDelivery(.fastest) }
+                }
+                if let note = DeliveryPlan.standardOnlyNote(plan) {
+                    Text(note)
+                        .font(.yardCaption)
+                        .foregroundStyle(Color.yard.ink3)
+                        .padding(.leading, Spacing.xs)
+                }
+            }
+            if selection == .custom {
+                let custom = DeliveryPlan.current(plan)
+                CheckoutOptionRow(
+                    title: "Custom",
+                    detail: custom.arrival ?? "Chosen per brand",
+                    isSelected: true,
+                    trailing: AnyView(orderPrice(custom.totalMinor, currency: currency))
+                ) {
+                    withAnimation(Motion.snappy) { model.perBrandOpen = true }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orderPrice(_ minor: Int?, currency: String) -> some View {
+        if let minor {
+            if minor == 0 {
+                Text("Free").font(.yardBodyEmphasis).foregroundStyle(Color.yard.success)
+            } else {
+                PriceText(minor: minor, currency: currency, font: .yardBodyEmphasis)
+            }
+        } else if model.shippingAfterAddress {
+            Text("After your address").font(.yardCallout).foregroundStyle(Color.yard.ink2)
+        } else {
+            Text("—").font(.yardBodyEmphasis).foregroundStyle(Color.yard.ink3)
+        }
+    }
+
+    /// "Choose per brand" opens each brand's own options inline (collapsed by default).
+    private func perBrandLink(_ plan: [DeliveryPlan.Brand]) -> some View {
+        Button {
+            withAnimation(Motion.snappy) { model.perBrandOpen.toggle() }
+        } label: {
+            HStack(spacing: Spacing.xs) {
+                Text(DeliveryPlan.offersPickup(plan) ? "Choose per brand (store pickup available)" : "Choose per brand")
+                    .font(.yardCallout.weight(.semibold))
+                    .foregroundStyle(Color.yard.ink)
+                Image(systemName: model.perBrandOpen ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.yard.ink2)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(model.perBrandOpen ? .isSelected : [])
     }
 
     private var paymentSection: some View {
@@ -1042,6 +1140,66 @@ struct CheckoutBrandShipping: View {
         } else {
             PriceText(minor: option.priceMinor, currency: option.currency, font: .yardBodyEmphasis)
         }
+    }
+}
+
+/// "Your parcels" under the order's delivery choice (2+ brands): each brand in arrival order with
+/// its chosen option's arrival, price and courier, "arrives first" / "arrives last". Read-only.
+struct CheckoutParcelsSummary: View {
+    let rows: [DeliveryPlan.Row]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            Text("Your parcels")
+                .font(.yardHeadline)
+                .foregroundStyle(Color.yard.ink)
+                .padding(.top, Spacing.xs)
+            VStack(spacing: Spacing.m) {
+                ForEach(rows) { row in
+                    HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.name)
+                                .font(.yardCallout.weight(.semibold))
+                                .foregroundStyle(Color.yard.ink)
+                                .lineLimit(1)
+                            if let from = row.from {
+                                Text(from)
+                                    .font(.yardCaption)
+                                    .foregroundStyle(Color.yard.ink3)
+                                    .lineLimit(1)
+                            }
+                            if let via = row.option?.viaText {
+                                CourierVia(text: via, imageURL: row.option?.courier?.imageURL)
+                            }
+                        }
+                        Spacer(minLength: Spacing.s)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(row.words)
+                                .font(.yardCallout)
+                                .foregroundStyle(row.isPending ? Color.yard.ink3 : Color.yard.ink)
+                                .multilineTextAlignment(.trailing)
+                            if let option = row.option {
+                                if option.free {
+                                    Text("Free").font(.yardCaptionEmphasis).foregroundStyle(Color.yard.success)
+                                } else {
+                                    PriceText(minor: option.priceMinor, currency: option.currency, font: .yardCaption, color: Color.yard.ink2)
+                                }
+                            }
+                            if let mark = row.mark {
+                                Text(mark.rawValue)
+                                    .font(.yardCaptionEmphasis)
+                                    .foregroundStyle(mark == .first ? Color.yard.onAcid : Color.yard.ink2)
+                                    .padding(.horizontal, Spacing.s)
+                                    .frame(minHeight: 22)
+                                    .background(mark == .first ? Color.yard.acid : Color.yard.surface2, in: Capsule())
+                            }
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+        .animation(Motion.snappy, value: rows)
     }
 }
 

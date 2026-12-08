@@ -161,10 +161,21 @@ struct BagGroupQuote: Decodable, Hashable, Sendable {
     let courierAtCheckout: Bool
     /// Its parcel delivery is priced by the courier at checkout (no address yet): "At checkout", not a number.
     let courierPending: Bool
+    /// The city the parcel ships from (`brand.originCity`, ShippingBrandDto); nil when absent or empty.
+    let originCity: String?
 
-    /// The quote route sends `brand: { name }` instead of `brandName`.
+    /// The brand who ships it (`brand: { id, name, originCity, originCountry, … }`): the quote route
+    /// names the brand here instead of `brandName`; both routes carry the origin city.
     private struct BrandRef: Decodable {
         let name: String?
+        let originCity: String?
+
+        enum CodingKeys: String, CodingKey { case name, originCity }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = c.lenientOptional(.name)
+            originCity = c.lenientOptional(.originCity)
+        }
     }
 
     enum CodingKeys: String, CodingKey { case brandId, brandName, unavailable, reason, options, courierAtCheckout, courierPending, brand }
@@ -172,11 +183,14 @@ struct BagGroupQuote: Decodable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         brandId = c.lenient(.brandId, "")
         let direct: String = c.lenient(.brandName, "")
-        if direct.isEmpty, let ref = c.lenientOptional(.brand, as: BrandRef.self), let n = ref.name {
+        let ref = c.lenientOptional(.brand, as: BrandRef.self)
+        if direct.isEmpty, let n = ref?.name {
             brandName = n
         } else {
             brandName = direct
         }
+        let origin = ref?.originCity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        originCity = origin.isEmpty ? nil : origin
         unavailable = c.lenient(.unavailable, false)
         reason = c.lenientOptional(.reason)
         options = c.lenient(.options, [])
@@ -186,7 +200,7 @@ struct BagGroupQuote: Decodable, Hashable, Sendable {
         courierAtCheckout = c.lenient(.courierAtCheckout, false) || pending
     }
 
-    init(brandId: String, brandName: String, unavailable: Bool = false, reason: String? = nil, options: [BagQuoteOption], courierAtCheckout: Bool = false, courierPending: Bool = false) {
+    init(brandId: String, brandName: String, unavailable: Bool = false, reason: String? = nil, options: [BagQuoteOption], courierAtCheckout: Bool = false, courierPending: Bool = false, originCity: String? = nil) {
         self.brandId = brandId
         self.brandName = brandName
         self.unavailable = unavailable
@@ -194,6 +208,7 @@ struct BagGroupQuote: Decodable, Hashable, Sendable {
         self.options = options
         self.courierAtCheckout = courierAtCheckout || courierPending
         self.courierPending = courierPending
+        self.originCity = originCity
     }
 
     /// The option a bag or checkout prices for a brand (the website's optionFor + priceCart): the

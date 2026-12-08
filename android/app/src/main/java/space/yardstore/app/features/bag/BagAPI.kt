@@ -6,6 +6,9 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import space.yardstore.app.core.models.Cart
 import space.yardstore.app.core.models.ChargesConfig
 import space.yardstore.app.core.networking.APIClient
@@ -145,11 +148,18 @@ data class BagGroupQuote(
     val courierAtCheckout: Boolean = false,
     /** Its parcel delivery is priced by the courier at checkout (no address yet): "At checkout", not a number. */
     val courierPending: Boolean = false,
-    /** The quote route sends `brand: { name }` instead of `brandName` (see [normalized]). */
-    val brand: BrandRef? = null,
+    /**
+     * The brand who ships it (`brand: { id, name, originCity, originCountry, … }`, ShippingBrandDto): the
+     * quote route names the brand here instead of `brandName` (see [normalized]); both routes carry the
+     * origin city. Kept as raw JSON so an odd value never fails the cart.
+     */
+    val brand: JsonElement? = null,
 ) {
-    @Serializable
-    data class BrandRef(val name: String? = null)
+    /** The city the parcel ships from (`brand.originCity`); null when absent, empty or odd. */
+    val originCity: String? get() = brandString("originCity")
+
+    private fun brandString(field: String): String? =
+        ((brand as? JsonObject)?.get(field) as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
 
     /** Ships by courier (GET /api/cart marks only `courierPending`; a pending group ships by courier too). */
     val shipsByCourier: Boolean get() = courierAtCheckout || courierPending
@@ -159,9 +169,8 @@ data class BagGroupQuote(
 
     /** The quote route's shape moved into the cart's (brand name, option prices). */
     fun normalized(): BagGroupQuote = copy(
-        brandName = brandName.ifEmpty { brand?.name.orEmpty() },
+        brandName = brandName.ifEmpty { brandString("name").orEmpty() },
         options = options.map { it.normalized() },
-        brand = null,
     )
 
     /**

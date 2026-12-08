@@ -28,6 +28,19 @@
   reason + Retry, or the brand is blocked with the reason + Retry; a failed request → Retry. Signed out → sign-in
   gate + Sign in sheet. Payments off → the server's "Payments open soon…" notice, Pay disabled.
   Stub mode → notice; the checkout goes straight to the confirmation (nothing charged).
+- **Multi-brand delivery** (2+ brands; `DeliveryPlan.swift`, pure; tests `YardTests/DeliveryPlanTests.swift`): ONE
+  delivery choice for the order instead of per-brand selection. **Standard** = each brand's cheapest parcel option
+  (tie → sooner), **Express** = each brand's fastest (tie → cheaper), shown only when it differs, with "Kente House
+  ships Standard only" / "2 brands ship Standard only"; when Express doesn't bring the order's last day forward its
+  subtitle reads "2 parcels arrive sooner, by Fri 11 Dec" (`expressDetail`); each row has the order's delivery total and "Everything
+  arrives by Fri 18 Dec" (pickup left out; no total → "After your address" / "—" like the summary). Never store
+  pickup or an unavailable option. Default = Standard (`CheckoutModel.orderDelivery`; `choiceKey(for:)` = the
+  shopper's per-brand pick, else the order-level pick). A per-brand change that matches neither shows a selected
+  **Custom** row. Below: **Your parcels** (read-only: brand, "from {city}" from the quote's `brand.originCity`, the
+  chosen option's arrival, price, "via {courier}", "arrives first" / "arrives last"; pickup → "ready for pickup";
+  unpriced → "arrival shown once priced"). Then **Choose per brand** ("(store pickup available)" when any brand
+  offers it), collapsed by default, opens the per-brand blocks inline; a brand needing attention (courier waiting /
+  failed, doesn't ship here, pickup-only fallback) shows its block anyway. Pay is unchanged (same `shipping[]`).
 - Payment: the provider's hosted page (`payment.authorizationUrl`, Paystack or Bachs) opens in
   `SFSafariViewController` (full-screen cover). While it is open the app polls the checkout; on
   Done it verifies and polls ~30 s. Paid/review → `router.pop()` + `.orderConfirmation(checkoutId:)`
@@ -61,7 +74,7 @@ Order detail and the confirmation ticket show "Service fee" and "VAT (7.5%)" whe
 ## Files
 
 `BagView.swift`, `CheckoutView.swift`, `CheckoutModel.swift` (form, validation, pay + polling),
-`BagAPI.swift` (quote/checkout models, `BagQuoteLoader`), `BagMarkets.swift` (countries, phone /
+`BagAPI.swift` (quote/checkout models, `BagQuoteLoader`), `DeliveryPlan.swift` (order-level delivery + Your parcels), `BagMarkets.swift` (countries, phone /
 postcode rules, charge currency, payment methods, arrival formatting, persisted ship-to),
 `BagPaymentSafariView.swift`. Private helpers are prefixed `Bag…` / `Checkout…`.
 
