@@ -53,6 +53,7 @@ import space.yardstore.app.designsystem.YardShapes
 import space.yardstore.app.designsystem.or
 import space.yardstore.app.designsystem.rememberReducedMotion
 import space.yardstore.app.designsystem.rememberYardHaptics
+import space.yardstore.app.designsystem.components.BrandLogo
 import space.yardstore.app.designsystem.components.RemoteImage
 import space.yardstore.app.designsystem.components.pressableClick
 import space.yardstore.app.designsystem.yard
@@ -62,7 +63,7 @@ import space.yardstore.app.designsystem.yard
 /** Money in a brand's currency (minor units), never capped (platform totals pass Int). */
 fun studioMoney(minor: Long, currency: String): String = MoneyFormatter.format(minor, currency)
 
-/** A brand's logo, or its initials on a violet disc while there is none (or it fails to load). */
+/** A brand's logo, or its initials (acid on near-black) while there is none: [BrandLogo]. */
 @Composable
 fun StudioBrandMark(
     name: String,
@@ -70,26 +71,8 @@ fun StudioBrandMark(
     logoSrc: String?,
     modifier: Modifier = Modifier,
     size: Dp = 40.dp,
-    /** On a violet surface pass acid (and [onFill] onAcid) so the disc still reads. */
-    fill: Color = Color.yard.violetFill,
-    onFill: Color = Color.yard.onVioletFill,
 ) {
-    Box(
-        modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(fill, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            initials.ifBlank { name.take(1).uppercase() }.take(2),
-            style = YardFonts.display((size.value * 0.4f).sp),
-            color = onFill,
-        )
-        if (!logoSrc.isNullOrBlank()) {
-            RemoteImage(Config.url(logoSrc), Modifier.fillMaxWidth().fillMaxHeight(), maxPixelSize = 256, placeholder = {})
-        }
-    }
+    BrandLogo(name, logoSrc, modifier, size = size, initials = initials)
 }
 
 /**
@@ -113,6 +96,8 @@ fun StudioTextField(
     singleLine: Boolean = true,
     /** Hide what's typed (passwords, authenticator codes). */
     password: Boolean = false,
+    /** Shown but not editable (members without the permission to change it). */
+    readOnly: Boolean = false,
     onImeAction: () -> Unit = {},
 ) {
     val bg = if (onColor) Color.yard.onPhoto else Color.yard.surface2
@@ -125,7 +110,8 @@ fun StudioTextField(
             value = value,
             onValueChange = onValueChange,
             singleLine = singleLine,
-            textStyle = textStyle.copy(color = fg),
+            readOnly = readOnly,
+            textStyle = textStyle.copy(color = if (readOnly) fg.copy(alpha = 0.7f) else fg),
             cursorBrush = SolidColor(fg),
             visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
             keyboardOptions = KeyboardOptions(capitalization = capitalization, autoCorrectEnabled = false, keyboardType = keyboardType, imeAction = imeAction),
@@ -150,7 +136,7 @@ fun StudioTextField(
                 }
             },
         )
-        if (error != null) {
+        if (!error.isNullOrEmpty()) {
             Text(error, style = YardFonts.captionEmphasis, color = if (onColor) Color.yard.onAcid else Color.yard.danger)
         }
     }

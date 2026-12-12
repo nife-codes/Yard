@@ -109,7 +109,7 @@ ios/
   Yard/Features/Saved/             saved        (wishlist + following feed)
   Yard/Features/Shop/              shop         (categories, shop listing with filters/sort, collections)
   Yard/Features/Charts/            charts
-  Yard/Features/Around/            around       (MapKit)
+  Yard/Features/Around/            around       (the website's globe: MapLibre GL JS page in a WKWebView)
   Yard/Features/Notifications/     notifications
   YardLiveActivity/                live-activity (widget extension: ActivityKit Live Activity + Dynamic Island)
   Yard/Features/LiveActivity/      live-activity (app side: start/update/end the activity; shared attributes)
@@ -118,7 +118,7 @@ ios/
 Shared design-system components (foundation builds these; everyone uses them, nobody re-invents
 them): `YardButton` (primary/secondary/onPhoto/destructive, loading state), `Chip`, `Tag`,
 `RemoteImage` (cached async image with placeholder shimmer and fade-in), `MasonryGrid`
-(two-column, height-balanced), `ProductTile`, `BrandAvatar`, `PriceText`, `SectionHeader`,
+(two-column, height-balanced), `ProductTile`, `BrandLogo`, `BankLogo`, `PriceText`, `SectionHeader`,
 `GlassIconButton`, `SegmentedPill`, `EmptyState`, `Skeleton`, `Toast` (environment-driven),
 `QuantityStepper`, `YardSheet` styling, `Card`.
 
