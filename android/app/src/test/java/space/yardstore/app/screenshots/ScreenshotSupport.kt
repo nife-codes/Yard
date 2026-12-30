@@ -18,11 +18,15 @@ import coil3.request.ImageResult
 import coil3.request.SuccessResult
 import coil3.request.crossfade
 import kotlinx.serialization.encodeToString
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import space.yardstore.app.core.Config
+import space.yardstore.app.core.ShopColoursFixtures
+import space.yardstore.app.core.models.ShopColours
 import space.yardstore.app.core.models.BrandCard
 import space.yardstore.app.core.models.BrandsPage
 import space.yardstore.app.core.models.Cart
@@ -40,6 +44,7 @@ import space.yardstore.app.features.studio.StudioOrdersPage
 import space.yardstore.app.features.studio.StudioPrefs
 import space.yardstore.app.features.studio.StudioProductResponse
 import space.yardstore.app.features.studio.StudioProductsPage
+import space.yardstore.app.features.studio.StudioPromoCodesPage
 import space.yardstore.app.features.studio.StudioProposalsPage
 import space.yardstore.app.features.studio.StudioSwitchResult
 import space.yardstore.app.features.studio.StudioUnread
@@ -126,13 +131,20 @@ object FakeYardBackend {
     /** The signed-in shopper's brand memberships (`shopper.brands`), per screen. */
     @Volatile var sessionBrands: List<ShopperBrand> = emptyList()
 
-    /** Studio Home's dashboard for this screen: normal, or a brand-new shop. */
-    enum class StudioDashboardMode { Normal, NewShop }
+    /** Studio Home's dashboard for this screen: normal, a brand-new shop, or one that doesn't load. */
+    enum class StudioDashboardMode { Normal, NewShop, Down }
+
+    fun dashboardModeFor(screen: String): StudioDashboardMode = when (screen) {
+        "studio-home-new" -> StudioDashboardMode.NewShop
+        "studio-home-error" -> StudioDashboardMode.Down
+        else -> StudioDashboardMode.Normal
+    }
     @Volatile var dashboardMode: StudioDashboardMode = StudioDashboardMode.Normal
 
     fun respond(request: RecordedRequest): MockResponse {
         val url = request.requestUrl ?: return notFound
         val path = url.encodedPath
+        if (path.startsWith("/api/studio/storefront")) return storefront(path, url, request)
         if (path.startsWith("/api/studio/")) return studio(path, url)
         if (path.startsWith("/api/admin/")) return AdminFixtures.respond(path) ?: notFound
         return when {
@@ -171,16 +183,44 @@ object FakeYardBackend {
             path == "/api/auth/security" -> json(YouSecurity(method = "password", emailVerified = true, hasPassword = true))
             path == "/api/notifications/preferences" -> rawJson(PREFERENCES_JSON)
             path == "/api/inbox/settings" -> rawJson("""{"readReceipts":true}""")
+            path == "/api/activity/settings" -> rawJson("""{"personalPicks":true}""")
             else -> notFound
         }
     }
 
+    /** The member behind the Studio session (their role and permissions). */
+    @Volatile var studioProfile = StudioFixtures.profile
+    /** GET /api/studio/promotions; null: a server without them (404). */
+    @Volatile var promoCodes: StudioPromoCodesPage? = StudioFixtures.promoCodes
+
+    /** The last PUT /api/studio/storefront/colours, as sent. */
+    @Volatile var savedColours: String? = null
+
+    /** That save is answered only once this opens (null: at once). */
+    @Volatile var saveGate: CountDownLatch? = null
+
+    /** Shop colours: every look, a preview of the pairs the fixture has, and a save that is live at once. */
+    private fun storefront(path: String, url: okhttp3.HttpUrl, request: RecordedRequest): MockResponse = when (path) {
+        "/api/studio/storefront/colours" -> if (request.method == "PUT") {
+            savedColours = request.body.readUtf8()
+            saveGate?.await(30, TimeUnit.SECONDS)
+            rawJson("""{"live":true,"version":2}""")
+        } else {
+            rawJson(ShopColoursFixtures.json)
+        }
+        "/api/studio/storefront/colours/preview" ->
+            ShopColoursFixtures.previewJson(ShopColours(url.queryParameter("page").orEmpty(), url.queryParameter("main").orEmpty()))?.let(::rawJson) ?: notFound
+        "/api/studio/storefront" -> rawJson("""{"draft":{"config":{"coverPath":"/media/covers/kachi.jpg"}},"live":null}""")
+        else -> notFound
+    }
+
     /** Studio (docs/APP.md › Studio in the app), served from [StudioFixtures]. */
     private fun studio(path: String, url: okhttp3.HttpUrl): MockResponse = when {
-        path == "/api/studio/session/switch" -> json(StudioSwitchResult(profile = StudioFixtures.profile))
+        path == "/api/studio/session/switch" -> json(StudioSwitchResult(profile = studioProfile))
         path == "/api/studio/dashboard" -> when (dashboardMode) {
             StudioDashboardMode.Normal -> json(StudioFixtures.dashboard(if (url.queryParameter("days") == "30") 30 else 7))
             StudioDashboardMode.NewShop -> json(StudioFixtures.newShopDashboard)
+            StudioDashboardMode.Down -> MockResponse().setResponseCode(500).setHeader("Content-Type", "application/json").setBody("""{"error":{"code":"server","message":"Something went wrong. Try again."}}""")
         }
         path == "/api/studio/orders" -> {
             val f = url.queryParameter("fulfilment")
@@ -202,16 +242,27 @@ object FakeYardBackend {
         path == "/api/studio/inbox/unread" -> json(StudioUnread(2))
         path == "/api/studio/inbox/conversations" -> json(StudioFixtures.conversations)
         path.startsWith("/api/studio/inbox/conversations/") && path.endsWith("/messages") -> json(StudioFixtures.thread)
+        path == "/api/studio/promotions" -> promoCodes?.let { json(it) } ?: notFound
         path == "/api/studio/settings/notifications" -> json(StudioFixtures.notifications)
         path == "/api/studio/apply" -> json(StudioApplicationResponse(null))
         else -> notFound
     }
 
     /** Starts a server and points `Config.baseUrl` (hence every `APIClient`) at it. */
+    /**
+     * Answers wait for this when set: open it once the first frame is laid out. The first test of a
+     * cold JVM takes seconds to compose, and an answer resumes on the network's own thread, which
+     * would draw a frame while the main thread is still measuring that one.
+     */
+    @Volatile var gate: CountDownLatch? = null
+
     fun start(context: Context): MockWebServer {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse = respond(request)
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                gate?.await(30, TimeUnit.SECONDS)
+                return respond(request)
+            }
         }
         server.start()
         Config.init(context)

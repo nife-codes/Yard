@@ -6,6 +6,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.content.edit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import space.yardstore.app.core.Config
@@ -85,6 +88,9 @@ class StudioPrefs(private val prefsProvider: () -> SharedPreferences? = { Config
     }
 }
 
+/** The screen in front in Studio, and whether it lies over the tabs (Quick add, the payout account). */
+data class StudioFront(val place: String, val coversTabs: Boolean)
+
 /** Thrown by [StudioStore.call] when the shopper session itself is gone (the switch answered 401). */
 class StudioSignedOut : Exception("Your session ended. Sign in again.")
 
@@ -128,6 +134,11 @@ class StudioStore(
     }
     /** The brand picker sheet is showing. */
     var showsBrandPicker: Boolean by mutableStateOf(false)
+    /** What Studio shows, for the ask that waits for a settled screen ([StudioNotificationsHost]); null while it isn't composed. Kept by [StudioRootView]. */
+    var front: StudioFront? by mutableStateOf(null)
+        internal set
+    /** Notifications on this phone, as Studio's popup, alert, banner and Me see them. */
+    val notifications = StudioNotificationsState()
     /** The open brand's currency (from the dashboard), for prices typed in Quick add. */
     var brandCurrency: String? by mutableStateOf(null)
     /** Bumped on every brand change, so screens reload. */
@@ -153,6 +164,12 @@ class StudioStore(
         courierRevision += 1
     }
 
+    /**
+     * For a save that must finish, and say how it went, after its screen has gone (iOS: a free-standing
+     * Task). Everything else belongs to the screen's own scope.
+     */
+    val saveScope: CoroutineScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+
     private var switchedBrandId: String? = null
     private val switchLock = Mutex()
     private var appliedForUser: String? = null
@@ -173,6 +190,15 @@ class StudioStore(
 
     /** Has the open profile [permission]? Unknown (no switch yet) → true, the server still decides. */
     fun can(permission: String): Boolean = profile?.can(permission) ?: true
+
+    /** Whether the person's role may open Payouts (by role, not by permission; the server still decides). */
+    val seesPayouts: Boolean get() = profile?.seesPayouts ?: BrandMember.seesPayouts(activeBrand?.role)
+
+    /** The pushes this person gets for the open brand: by the brand session once it is open, else by their role. */
+    val pushTopics: Set<StudioPushTopic> get() = StudioPushTopic.of(memberRole, profile?.permissions)
+
+    /** The pushes this person gets for any of their brands (by role: all the app knows while shopping). */
+    val anyPushTopics: Set<StudioPushTopic> get() = studioBrands.flatMapTo(mutableSetOf()) { StudioPushTopic.of(it.role) }
 
     /**
      * Applies the remembered mode once per signed-in account (launch, sign-in). Signed out:

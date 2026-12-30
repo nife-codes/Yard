@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// A shimmering placeholder block for loading states.
+/// A shimmering placeholder block for loading states. While one shows, the screen's content isn't
+/// there yet (Docs/quality.md).
 ///
 ///   Skeleton().frame(height: 220)                      // image-radius block
 ///   Skeleton(cornerRadius: 6).frame(width: 120, height: 14)   // a text line
@@ -15,6 +16,7 @@ struct Skeleton: View {
 
     var cornerRadius: CGFloat = Radius.image
     var shape: ShapeKind = .rounded
+    @Environment(\.yard) private var yard
 
     init(cornerRadius: CGFloat = Radius.image, shape: ShapeKind = .rounded) {
         self.cornerRadius = cornerRadius
@@ -25,23 +27,25 @@ struct Skeleton: View {
         Group {
             switch shape {
             case .rounded:
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(Color.yard.surface2)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(yard.surface2)
             case .circle:
-                Circle().fill(Color.yard.surface2)
+                Circle().fill(yard.surface2)
             case .capsule:
-                Capsule().fill(Color.yard.surface2)
+                Capsule().fill(yard.surface2)
             }
         }
         .shimmering()
         .accessibilityHidden(true)
+        .countsAsPlaceholder()
     }
 }
 
 /// Sweeps a soft highlight across the view, masked to its shape.
 private struct ShimmerModifier: ViewModifier {
     var active: Bool
-    /// Peak opacity of the `ink` highlight (0.07 for placeholders).
+    /// Peak opacity of the highlight (0.07 for placeholders).
     var highlight: Double = 0.07
+    var tint: Color = Color.yard.ink
     @State private var phase: CGFloat = -1
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -54,7 +58,7 @@ private struct ShimmerModifier: ViewModifier {
                 .overlay(
                     GeometryReader { geo in
                         LinearGradient(
-                            colors: [Color.yard.ink.opacity(0), Color.yard.ink.opacity(highlight), Color.yard.ink.opacity(0)],
+                            colors: [tint.opacity(0), tint.opacity(highlight), tint.opacity(0)],
                             startPoint: .leading,
                             endPoint: .trailing
                         )
@@ -76,9 +80,10 @@ private struct ShimmerModifier: ViewModifier {
 
 extension View {
     /// A repeating shimmer (off when Reduce Motion is on). `highlight` is the peak opacity of the
-    /// sweep (`ink`); light text on a dark surface needs a stronger one to show.
-    func shimmering(_ active: Bool = true, highlight: Double = 0.07) -> some View {
-        modifier(ShimmerModifier(active: active, highlight: highlight))
+    /// sweep; light text on a dark surface needs a stronger one to show. `tint` is its colour (`ink`,
+    /// white on the Studio violet).
+    func shimmering(_ active: Bool = true, highlight: Double = 0.07, tint: Color = Color.yard.ink) -> some View {
+        modifier(ShimmerModifier(active: active, highlight: highlight, tint: tint))
     }
 }
 
@@ -120,6 +125,25 @@ struct MasonrySkeleton: View {
             }
         }
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// Loading placeholder for a row that scrolls sideways (product rails, brand avatars). It runs off the
+/// screen's edge like the real row; a plain `HStack` of fixed sizes would make the whole page wider
+/// than the phone.
+struct SkeletonRail<Item: View>: View {
+    var count: Int
+    var spacing: CGFloat = Spacing.m
+    @ViewBuilder let item: () -> Item
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: spacing) {
+                ForEach(0..<count, id: \.self) { _ in item() }
+            }
+            .padding(.horizontal, Spacing.gutter)
+        }
+        .scrollDisabled(true)
     }
 }
 

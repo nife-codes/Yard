@@ -33,6 +33,7 @@ struct RootView: View {
                 RouteView(route: route)
                     .yardRouteDestinations()
             }
+            .environment(\.screenPlace, .sheet)
             // Sign in / create account holds typed input: it closes with its X only.
             .interactiveDismissDisabled(route == .signIn)
             .yardToastHost(toast)
@@ -45,6 +46,7 @@ struct RootView: View {
         .yardToastHost(toast)
         // Yard Admin (yard://admin, past the admin sign-in) over whichever side is showing.
         .adminPresenter()
+        // Who is signed in first; the shopper's data (bag, follows, saved) loads after it below.
         .task {
             await session.refresh()
         }
@@ -58,8 +60,12 @@ struct RootView: View {
             studio.enterShopping()
             router.present(.signIn)
         }
-        // Reload the shopper's data whenever who is signed in changes (launch, sign in, sign out).
-        .task(id: session.shopper?.id ?? "signed-out") {
+        // Reload the shopper's data whenever who is signed in changes (launch, sign in, sign out),
+        // only once the first session answer is in: a bag request started under "signed-out" was
+        // cancelled when the shopper id arrived, and if it carried the server's cookie renewal the
+        // new cookie was lost (signed out 15 s later). So at launch: the session, then the bag.
+        .task(id: shopperDataKey) {
+            guard session.hasLoaded else { return }
             await cart.load()
             if session.isSignedIn {
                 await follows.load()
@@ -71,9 +77,15 @@ struct RootView: View {
         }
     }
 
+    /// Whose data the tabs show: "pending" until the first session answer (nothing loads then),
+    /// then the shopper's id or "signed-out".
+    private var shopperDataKey: String {
+        session.hasLoaded ? (session.shopper?.id ?? "signed-out") : "pending"
+    }
+
     private var roleChoiceBinding: Binding<Bool> {
         Binding<Bool>(
-            get: { session.hasLoaded && session.isSignedIn && studio.needsRoleChoice && router.sheet == nil },
+            get: { studio.showsRoleChoice(session) && router.sheet == nil },
             set: { _ in }
         )
     }
@@ -84,6 +96,8 @@ struct RootView: View {
             ForEach(AppTab.allCases) { tab in
                 if visitedTabs.contains(tab) {
                     tabStack(tab)
+                        .environment(\.isFrontTab, router.selectedTab == tab)
+                        .environment(\.screenPlace, .shop(tab))
                         .opacity(router.selectedTab == tab ? 1 : 0)
                         .allowsHitTesting(router.selectedTab == tab)
                         .accessibilityHidden(router.selectedTab != tab)
@@ -110,24 +124,28 @@ struct RootView: View {
         case .home:
             NavigationStack(path: $router.homePath) {
                 HomeView()
+                    .watchedScreen(tab.sitePath, isRoot: true)
                     .yardRouteDestinations()
                     .safeAreaPadding(.bottom, Spacing.tabPillClearance)
             }
         case .search:
             NavigationStack(path: $router.searchPath) {
                 SearchView(query: "")
+                    .watchedScreen(tab.sitePath, isRoot: true)
                     .yardRouteDestinations()
                     .safeAreaPadding(.bottom, Spacing.tabPillClearance)
             }
         case .bag:
             NavigationStack(path: $router.bagPath) {
                 BagView()
+                    .watchedScreen(tab.sitePath, isRoot: true)
                     .yardRouteDestinations()
                     .safeAreaPadding(.bottom, Spacing.tabPillClearance)
             }
         case .you:
             NavigationStack(path: $router.youPath) {
                 YouView()
+                    .watchedScreen(tab.sitePath, isRoot: true)
                     .yardRouteDestinations()
                     .safeAreaPadding(.bottom, Spacing.tabPillClearance)
             }

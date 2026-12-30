@@ -21,6 +21,10 @@ struct YardApp: App {
 
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        QualityRecorder.shared.start()
+    }
+
     private var preferredScheme: ColorScheme? {
         (AppearancePreference(rawValue: appearance) ?? .system).colorScheme
     }
@@ -31,6 +35,7 @@ struct YardApp: App {
                 // BEFORE the .environment calls: a modifier applied after them sits above them
                 // and can't read the router, follow store or session (it crashed at launch).
                 .yardPushNotifications()
+                .watchesScreens()
                 .environment(session)
                 .environment(cart)
                 .environment(follows)
@@ -57,10 +62,10 @@ struct YardApp: App {
                     if AuthHandoffCallback.matches(url) {
                         return
                     }
-                    // yard://admin shows a neutral sign-in screen; nothing opens until its button
-                    // is tapped (admins are separate accounts).
+                    // yard://admin opens Admin, or Yard's sign-in page when no admin session is open
+                    // (admins are separate accounts).
                     if AdminEligibility.isAdminLink(url) {
-                        AdminStore.shared.present(startSignIn: false)
+                        AdminStore.shared.present()
                         return
                     }
                     // Studio links (yard://studio/…) open Studio mode when this account has a brand.
@@ -83,7 +88,7 @@ struct YardApp: App {
                         }
                         return
                     }
-                    if !router.open(url) {
+                    if !router.open(url, fromLink: true) {
                         // Not an app destination: hand it to the system (Safari).
                         UIApplication.shared.open(url)
                     }
@@ -108,7 +113,7 @@ struct YardApp: App {
                         }
                         return
                     }
-                    if !router.open(url) {
+                    if !router.open(url, fromLink: true) {
                         UIApplication.shared.open(url)
                     }
                 }
@@ -120,6 +125,12 @@ struct YardApp: App {
                     await cart.load()
                     // Re-attach running order Live Activities and refresh their state.
                     await LiveActivityManager.shared.resume()
+                }
+            } else if phase == .background {
+                // A turn later: the screens have then handed in what they were timing.
+                Task { @MainActor in
+                    ActivityRecorder.shared.flushInBackground()
+                    QualityRecorder.shared.flushInBackground()
                 }
             }
         }

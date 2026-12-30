@@ -150,27 +150,7 @@ data class StudioDashboard(
     val websitePieces: Int = 0,
     val topProducts: List<StudioTopProduct> = emptyList(),
     val storeViews: StudioStoreViews = StudioStoreViews(),
-) {
-    /** The sales window for a Home toggle. */
-    fun window(range: StudioRange): StudioSalesWindow = when (range) {
-        StudioRange.Today -> sales.today
-        StudioRange.Week -> sales.week
-        StudioRange.Month -> sales.month
-    }
-
-    fun views(range: StudioRange): Int = when (range) {
-        StudioRange.Today -> storeViews.today
-        StudioRange.Week -> storeViews.week
-        StudioRange.Month -> storeViews.month
-    }
-}
-
-/** Home's sales toggle. Today and week chart the 7-day series; month charts `days=30`. */
-enum class StudioRange(val title: String, val days: Int) {
-    Today("Today", 7),
-    Week("Week", 7),
-    Month("Month", 30),
-}
+)
 
 // endregion
 
@@ -248,7 +228,11 @@ data class StudioOrderDetail(
     val shipToPreview: OrderShipToPreview = OrderShipToPreview(),
     val placedAt: String = "",
     val currency: String = "USD",
+    /** The pieces after any discount. */
     val subtotalMinor: Long = 0,
+    /** What the brand's promo code took off the pieces (0 without one), and the code. */
+    val discountMinor: Long = 0,
+    val promoCode: String? = null,
     val shippingMinor: Long = 0,
     val totalMinor: Long = 0,
     val refundedMinor: Long = 0,
@@ -711,11 +695,28 @@ val InboxMessage.photos: List<InboxAttachment> get() = attachments.filter { it.u
 // region Settings and push
 
 @Serializable
-data class StudioPushChoices(val orders: Boolean = true, val messages: Boolean = true, val lowStock: Boolean = true, val payouts: Boolean = true)
+data class StudioPushChoices(
+    val orders: Boolean = true,
+    val messages: Boolean = true,
+    val lowStock: Boolean = true,
+    val payouts: Boolean = true,
+    /** "New orders by email". Null on a server that doesn't have it: no switch, and never sent. */
+    val ordersEmail: Boolean? = null,
+)
 
-/** GET / PUT /api/studio/settings/notifications. */
+/** GET / PUT /api/studio/settings/notifications: this member's choices for this shop. */
 @Serializable
-data class StudioNotificationSettings(val push: StudioPushChoices = StudioPushChoices())
+data class StudioNotificationSettings(
+    val push: StudioPushChoices = StudioPushChoices(),
+    /** Read beside `push` too, and sent back where it came from (the PUT is strict about its fields). */
+    val ordersEmail: Boolean? = null,
+) {
+    /** "New orders by email", or null when this server doesn't have it. */
+    val newOrderEmails: Boolean? get() = push.ordersEmail ?: ordersEmail
+
+    fun withNewOrderEmails(on: Boolean): StudioNotificationSettings =
+        if (push.ordersEmail == null && ordersEmail != null) copy(ordersEmail = on) else copy(push = push.copy(ordersEmail = on))
+}
 
 /** POST /api/studio/push/test. */
 @Serializable

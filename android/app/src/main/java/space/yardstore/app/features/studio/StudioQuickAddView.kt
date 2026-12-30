@@ -37,12 +37,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.outlined.AddPhotoAlternate
-import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -85,10 +79,12 @@ import space.yardstore.app.designsystem.Motion
 import space.yardstore.app.designsystem.Spacing
 import space.yardstore.app.designsystem.YardDisplayText
 import space.yardstore.app.designsystem.YardFonts
+import space.yardstore.app.designsystem.YardIcons
 import space.yardstore.app.designsystem.YardShapes
 import space.yardstore.app.designsystem.monospacedDigits
 import space.yardstore.app.designsystem.rememberReducedMotion
 import space.yardstore.app.designsystem.rememberYardHaptics
+import space.yardstore.app.designsystem.components.EmptyState
 import space.yardstore.app.designsystem.components.SlideToComplete
 import space.yardstore.app.designsystem.components.YardButton
 import space.yardstore.app.designsystem.components.YardButtonStyle
@@ -189,6 +185,9 @@ class StudioQuickAddModel(private val store: StudioStore?, previewCategories: Li
     val stock = mutableStateMapOf<String, Int>()
     var categories by mutableStateOf(previewCategories.orEmpty())
         private set
+    /** Why there are no [categories]; null while they load. */
+    var categoriesError by mutableStateOf<String?>(null)
+        private set
     var problem by mutableStateOf<String?>(null)
     var working by mutableStateOf<String?>(null)
         private set
@@ -198,13 +197,21 @@ class StudioQuickAddModel(private val store: StudioStore?, previewCategories: Li
     var draftReason by mutableStateOf<String?>(null)
         private set
 
-    val currency: String get() = store?.brandCurrency ?: "USD"
+    /** The shop's, and naira until it is loaded. It isn't sent: the server knows it. */
+    val currency: String get() = store?.brandCurrency ?: "NGN"
 
     fun loadCategories() {
         val store = store ?: return
         if (categories.isNotEmpty()) return
+        categoriesError = null
         viewModelScope.launch {
-            runCatching { categories = store.categories() }
+            try {
+                categories = store.categories().ifEmpty { throw APIError.http(404) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                categoriesError = APIError.messageFor(APIError.network(e))
+            }
             if (store.brandCurrency == null) runCatching { store.brandCurrency = store.dashboard(7).brand.currency }
         }
     }
@@ -373,7 +380,7 @@ internal fun StudioQuickAddScreen(model: StudioQuickAddModel, onClose: () -> Uni
                     if (!model.back()) onClose()
                 },
                 contentAlignment = Alignment.Center,
-            ) { Icon(if (model.step == QuickAddStep.Photos) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = Color.yard.ink) }
+            ) { Icon(if (model.step == QuickAddStep.Photos) YardIcons.XBold else YardIcons.CaretLeftBold, contentDescription = null, tint = Color.yard.ink, modifier = Modifier.size(18.dp)) }
             Spacer(Modifier.width(Spacing.m))
             StudioProgressBar((model.step.ordinal + 1f) / QuickAddStep.entries.size, Modifier.weight(1f), track = Color.yard.surface2, fill = Color.yard.ink)
             Text("${model.step.ordinal + 1}/${QuickAddStep.entries.size}", style = YardFonts.captionEmphasis, color = Color.yard.ink2, modifier = Modifier.padding(start = Spacing.m))
@@ -482,7 +489,7 @@ private fun PhotosStep(model: StudioQuickAddModel, opening: Boolean, canTakePhot
                     Modifier.align(Alignment.TopEnd).padding(6.dp).size(28.dp).background(Color.yard.scrim.copy(alpha = 0.6f), CircleShape)
                         .pressableClick(onClickLabel = "Remove photo ${i + 1}") { haptics.tick(); model.photos.removeAt(i) },
                     contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.Close, contentDescription = null, tint = Color.yard.onPhoto, modifier = Modifier.size(16.dp)) }
+                ) { Icon(YardIcons.XBold, contentDescription = null, tint = Color.yard.onPhoto, modifier = Modifier.size(16.dp)) }
             }
         }
         if (model.photos.size < QuickAddRules.MAX_PHOTOS) {
@@ -495,7 +502,7 @@ private fun PhotosStep(model: StudioQuickAddModel, opening: Boolean, canTakePhot
                     CircularProgressIndicator(color = Color.yard.ink, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
                 } else {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Outlined.AddPhotoAlternate, contentDescription = null, tint = Color.yard.ink)
+                        Icon(YardIcons.Images, contentDescription = null, tint = Color.yard.ink, modifier = Modifier.size(22.dp))
                         Text("Library", style = YardFonts.caption, color = Color.yard.ink2)
                     }
                 }
@@ -506,7 +513,7 @@ private fun PhotosStep(model: StudioQuickAddModel, opening: Boolean, canTakePhot
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Outlined.PhotoCamera, contentDescription = null, tint = Color.yard.onAcid)
+                        Icon(YardIcons.Camera, contentDescription = null, tint = Color.yard.onAcid, modifier = Modifier.size(22.dp))
                         Text("Camera", style = YardFonts.caption, color = Color.yard.onAcid)
                     }
                 }
@@ -522,10 +529,11 @@ private fun NameStep(model: StudioQuickAddModel) {
     val haptics = rememberYardHaptics()
     StudioTextField(model.title, { model.title = it.take(120); model.problem = null }, "Product name", label = "Product name", large = true, capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done)
     Text("Category", style = YardFonts.headline, color = Color.yard.ink)
-    if (model.categories.isEmpty()) {
-        CircularProgressIndicator(color = Color.yard.ink, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
-    } else {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
+    val error = model.categoriesError
+    when {
+        model.categories.isEmpty() && error != null -> EmptyState.Error(error) { model.loadCategories() }
+        model.categories.isEmpty() -> CircularProgressIndicator(color = Color.yard.ink, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+        else -> FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.s), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
             model.categories.forEach { c ->
                 val on = model.category == c.slug
                 Text(
@@ -573,7 +581,7 @@ private fun OptionsStep(model: StudioQuickAddModel) {
                 Box(
                     Modifier.padding(start = Spacing.s).size(36.dp).background(Color.yard.surface2, CircleShape).pressableClick(onClickLabel = "Remove option") { haptics.tick(); model.options.removeAt(index) },
                     contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Filled.Close, contentDescription = null, tint = Color.yard.ink, modifier = Modifier.size(16.dp)) }
+                ) { Icon(YardIcons.XBold, contentDescription = null, tint = Color.yard.ink, modifier = Modifier.size(16.dp)) }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(Spacing.xs), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                 option.values.forEach { v ->
@@ -656,7 +664,7 @@ private fun QuickAddDone(model: StudioQuickAddModel, product: StudioProduct, onS
             Text(draft ?: "${product.title} is on Yard now. Share it while it's fresh.", style = YardFonts.title, color = fg)
             Spacer(Modifier.weight(1f))
             if (draft == null) {
-                StudioBlackPill("Share link", icon = Icons.Outlined.IosShare, onClick = onShare)
+                StudioBlackPill("Share link", icon = YardIcons.Export, onClick = onShare)
             }
             YardButton("Done", style = if (draft == null) YardButtonStyle.OnPhoto else YardButtonStyle.Primary) { onClose() }
         }

@@ -95,23 +95,24 @@ enum StudioTab: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    var systemImage: String {
+    var icon: YardIcon {
         switch self {
-        case .home: return "house"
-        case .orders: return "shippingbox"
-        case .add: return "plus"
-        case .products: return "square.grid.2x2"
-        case .me: return "person"
+        case .home: return .house
+        case .orders: return .package
+        case .add: return .plusBold
+        case .products: return .squaresFour
+        case .me: return .user
         }
     }
 
-    var selectedSystemImage: String {
+    /// The filled icon while the tab is selected.
+    var selectedIcon: YardIcon {
         switch self {
-        case .home: return "house.fill"
-        case .orders: return "shippingbox.fill"
-        case .add: return "plus"
-        case .products: return "square.grid.2x2.fill"
-        case .me: return "person.fill"
+        case .home: return .houseFill
+        case .orders: return .packageFill
+        case .add: return .plusBold
+        case .products: return .squaresFourFill
+        case .me: return .userFill
         }
     }
 }
@@ -131,6 +132,10 @@ enum StudioRoute: Hashable, Sendable {
     case shipping
     /// The courier pickup address (from Shipping, or the readiness banner on Home and Orders).
     case courierPickup
+    /// Me › Shop colours: the looks, two colours of their own, Save.
+    case shopColours
+    /// Me › Promo codes: the shop's codes for checkout.
+    case promoCodes
 }
 
 /// A Studio deep link: `yard://studio/…` (push `data.link`) or the website path `/studio/…`
@@ -254,6 +259,9 @@ final class StudioStore {
     /// Bumped when data changed elsewhere (order shipped, product added) so lists reload.
     private(set) var dataVersion: Int = 0
 
+    /// Home's last figures (`StudioHomeModel`), kept while Home is off screen.
+    private(set) var home: StudioHomeModel = StudioHomeModel()
+
     // Badges
     var toShipCount: Int = 0
     var unreadCount: Int = 0
@@ -269,6 +277,9 @@ final class StudioStore {
     /// Brands whose readiness banner was dismissed (until the app restarts, like the website's
     /// session-only dismissal).
     var dismissedCourierBanners: Set<String> = []
+
+    /// The notifications banner was closed (until the app restarts, like the courier one).
+    var notificationsBannerClosed: Bool = false
 
     /// Set when a Studio call finds the shopper session gone; the root presents sign-in.
     var needsSignIn: Bool = false
@@ -292,11 +303,29 @@ final class StudioStore {
         return StudioModeChoice.needsRoleChoice(brands: brands, recorded: recordedRole, demo: isDemo)
     }
 
+    /// The role screen covers the app (once the root has no sheet up): only for a session that is known.
+    func showsRoleChoice(_ session: SessionStore) -> Bool {
+        session.hasLoaded && session.isSignedIn && needsRoleChoice
+    }
+
     /// True when the open brand session's role may `permission` (unknown → allowed; the
     /// server still refuses with 403).
     func can(_ permission: String) -> Bool {
         guard let profile, profile.brand.id == activeBrandId else { return true }
         return profile.can(permission)
+    }
+
+    /// The pushes the open brand sends this member (`StudioPushTopic`): by the brand session's
+    /// permissions once it is open, by their role until then.
+    var pushTopics: Set<StudioPushTopic> {
+        guard let brand = activeBrand else { return [] }
+        let session: StudioBrandProfile? = profile?.brand.id == brand.id ? profile : nil
+        return StudioPushTopic.of(role: brand.role, permissions: session?.permissions)
+    }
+
+    /// The pushes any of their brands sends them, by role: all the app knows while shopping.
+    var anyPushTopics: Set<StudioPushTopic> {
+        studioBrands.reduce(into: []) { $0.formUnion(StudioPushTopic.of(role: $1.role)) }
     }
 
     // MARK: Session sync
@@ -321,7 +350,7 @@ final class StudioStore {
         brands = shopper.brands
         isDemo = shopper.demo
         recordedRole = preferences.role(for: shopper.id)
-        YardPushCenter.shared.setStudioCapable(canOpenStudio)
+        YardPushCenter.shared.setStudioCapable(canOpenStudio, asks: !anyPushTopics.isEmpty)
 
         let remembered = preferences.brandId(for: shopper.id)
         let pick = StudioModeChoice.brand(in: brands, remembered: activeBrandId ?? remembered)
@@ -525,6 +554,7 @@ final class StudioStore {
         websitePieces = 0
         suggestionsPending = 0
         brandCurrency = nil
+        home = StudioHomeModel()
     }
 
     // MARK: Previews

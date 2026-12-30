@@ -13,7 +13,6 @@ enum AdminMeAction: Hashable {
 @MainActor
 struct AdminMeView: View {
     @Environment(AdminStore.self) private var admin
-    @Environment(ToastCenter.self) private var toast
 
     @State private var webPage: YouWebPage?
     @State private var signingOut = false
@@ -59,11 +58,9 @@ struct AdminMeView: View {
         signingOut = true
         Haptics.impact(.medium)
         Task { @MainActor in
-            // Signs out on the server and locally; the session end sends Admin back to Home's
-            // defaults (tabs, stacks, counts and closed cards forgotten) and to the sign-in screen.
+            // Signs out on the server and locally, then Admin closes.
             await admin.signOut()
             signingOut = false
-            toast.show("Signed out of Admin")
         }
     }
 }
@@ -93,13 +90,13 @@ struct AdminMeContent: View {
             StudioGroup("Tools") {
                 ForEach(tools) { page in
                     Button { onAction(.page(page)) } label: {
-                        SettingsRow(page.title, systemImage: page.systemImage)
+                        SettingsRow(page.title, icon: page.icon)
                     }
                     .buttonStyle(.plain)
                     divider
                 }
                 Button { onAction(.web("/admin")) } label: {
-                    SettingsRow("Yard Admin on the web", systemImage: "safari")
+                    SettingsRow("Yard Admin on the web", icon: .arrowSquareOut)
                 }
                 .buttonStyle(.plain)
             }

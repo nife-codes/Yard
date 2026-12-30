@@ -77,6 +77,7 @@ import kotlinx.coroutines.withContext
 import space.yardstore.app.app.LocalRouter
 import space.yardstore.app.app.LocalTabPillClearance
 import space.yardstore.app.app.Route
+import space.yardstore.app.core.activity.withoutNotForMe
 import space.yardstore.app.core.models.BrandCard
 import space.yardstore.app.core.models.BrandsPage
 import space.yardstore.app.core.models.Drop
@@ -328,7 +329,9 @@ fun FollowingView() {
     Column(Modifier.fillMaxSize().yardScreenBackground()) {
         YardTopBar("Following")
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (!session.isSignedIn) {
+            // The invite only once the server said nobody is signed in; while the first read is
+            // still being retried ("connecting"), the loading look.
+            if (!session.isSignedIn && session.hasLoaded) {
                 SavedSignInInvite(
                     title = "Following",
                     message = "Follow brands and their new pieces, collections, drop announcements and stories arrive here, in the order they happen. Sign in to start.",
@@ -336,7 +339,7 @@ fun FollowingView() {
                     bottomPadding = bottom,
                 ) { router.present(Route.SignIn) }
             } else {
-                when (val phase = model.phase) {
+                when (val phase = if (session.isSignedIn) model.phase else FollowingViewModel.Phase.Loading) {
                     FollowingViewModel.Phase.Idle, FollowingViewModel.Phase.Loading -> Column(
                         Modifier
                             .fillMaxSize()
@@ -392,7 +395,7 @@ private fun FollowingLoaded(
     val refreshState = rememberPullToRefreshState()
     val followedDrops = model.drops.filter { follows.isFollowing(it.brand.id) }
     val suggestions = model.suggestions(follows)
-    val pieces = model.pieces
+    val pieces = model.pieces?.let { withoutNotForMe(it) }
     val window = LocalYardWindow.current
     // The suggestions card keeps a readable width on tablets (start-aligned with the headers).
     val readable = if (window.contentMaxWidth.isSpecified) Modifier.widthIn(max = window.contentMaxWidth) else Modifier

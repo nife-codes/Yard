@@ -117,12 +117,15 @@ enum StudioAPI {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
         request.timeoutInterval = 90
+        let watched = QualityRecorder.shared.watch(request)
         let result: (Data, URLResponse)
         do {
             result = try await api.session.upload(for: request, from: body)
         } catch {
+            watched?.failed(error)
             throw APIError.network(error)
         }
+        watched?.answered(result.1)
         guard let http = result.1 as? HTTPURLResponse else {
             throw APIError(status: 0, code: "network", message: "We couldn't reach Yard. Try again.")
         }
@@ -228,14 +231,38 @@ enum StudioAPI {
         }
     }
 
-    // MARK: Settings
+    // MARK: Promo codes
 
-    static func pushPrefs() async throws -> StudioPushPrefs {
-        try await api.get("/api/studio/settings/notifications", as: StudioPushPrefsEnvelope.self).push
+    /// Any member may read them; owners and admins write. 404: an older server.
+    static func promoCodes() async throws -> StudioPromoCodesPage {
+        try await api.get("/api/studio/promotions", as: StudioPromoCodesPage.self)
     }
 
-    static func savePushPrefs(_ prefs: StudioPushPrefs) async throws -> StudioPushPrefs {
-        try await api.put("/api/studio/settings/notifications", body: StudioPushPrefsEnvelope(push: prefs), as: StudioPushPrefsEnvelope.self).push
+    static func createPromoCode(_ body: StudioPromoCodeBody) async throws -> StudioPromoCode {
+        try await api.post("/api/studio/promotions", body: body, as: StudioPromoCodeEnvelope.self).promotion
+    }
+
+    /// Only what `body` sets changes.
+    static func updatePromoCode(_ id: String, _ body: StudioPromoCodeBody) async throws -> StudioPromoCode {
+        try await api.patch("/api/studio/promotions/\(escaped(id))", body: body, as: StudioPromoCodeEnvelope.self).promotion
+    }
+
+    static func deletePromoCode(_ id: String) async throws {
+        try await api.send(.delete, "/api/studio/promotions/\(escaped(id))")
+    }
+
+    static func collections() async throws -> [StudioCollection] {
+        try await api.get("/api/studio/catalog/collections", as: StudioCollectionsPage.self).collections
+    }
+
+    // MARK: Settings
+
+    static func pushPrefs() async throws -> StudioPushPrefsEnvelope {
+        try await api.get("/api/studio/settings/notifications", as: StudioPushPrefsEnvelope.self)
+    }
+
+    static func savePushPrefs(_ prefs: StudioPushPrefsEnvelope) async throws -> StudioPushPrefsEnvelope {
+        try await api.put("/api/studio/settings/notifications", body: prefs, as: StudioPushPrefsEnvelope.self)
     }
 
     static func testPush() async throws -> StudioPushTestResult {

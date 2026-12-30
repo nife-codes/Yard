@@ -53,7 +53,9 @@ and behaviour (`src/app/api/**/route.ts`, `src/lib/api/**`, `src/server/**`).
 
 Same as `ios/AGENTS.md` › Brand look. Tokens: `Color.yard.bg, surface, surface2, line, ink, ink2,
 ink3, acid, onAcid, purple, violet, danger, success, onPhoto, onPhotoInk, scrim`. Text on acid =
-`onAcid`. Cards 20dp, images 16dp, buttons/chips full pills. Primary = acid pill + black text,
+`onAcid`. On a brand's page and its collections these can be the shop's own colours (`ShopTheme`,
+Docs/brands.md): shared parts must keep reading the tokens, and glass over a photo goes inside
+`YardOwnColours { }`. Cards 20dp, images 16dp, buttons/chips full pills. Primary = acid pill + black text,
 secondary = `surface2` pill + `ink`, on a photo = white pill + black text. Display headlines are
 heavy condensed capitals (`YardDisplayText`). Motion = `Motion.spring()`; haptics
 (`LocalHapticFeedback`) on taps that change state (follow, add to bag, pay). Design references:
@@ -62,7 +64,7 @@ heavy condensed capitals (`YardDisplayText`). Motion = `Motion.spring()`; haptic
 ## Data: the live API
 
 Exactly as iOS: base `https://yardstore.space` (`Config.baseUrl`; dev override = SharedPreferences
-`yard` / key `yard.baseURLOverride`), `X-Yard-Client: 2` on every request (`APIClient.CLIENT_VERSION`; "1" = legacy apps, no fee/VAT), `Origin` + JSON
+`yard` / key `yard.baseURLOverride`), `X-Yard-Client: 2` on every request (`APIClient.CLIENT_VERSION`; "1" = legacy apps, no service fee), `Origin` + JSON
 `Content-Type` on non-GET (done for you by `APIClient`), cookie auth (`yard_s`, persisted across
 restarts by `PersistentCookieJar`), errors `{error:{code,message,fields}}` → `APIError` whose
 `message` you show as-is. Media paths come back relative: `Config.url(path)` (RemoteImage does it).
@@ -88,7 +90,7 @@ android/
   app/src/main/java/space/yardstore/app/
     app/            foundation  YardApp, AppContainer, MainActivity, RootView (tab pill), Router (Route), RouteView
     designsystem/   foundation  Theme, Typography, Metrics, YardLogo, PreviewSupport, components/
-    core/           foundation  Config, Formatters, AppearancePreference, WebPages, networking/, models/, stores/
+    core/           foundation  Config, Formatters, AppearancePreference, WebPages, networking/, models/, stores/, activity/ (Docs/activity.md), quality/ (Docs/quality.md)
     features/home/          home
     features/search/        search
     features/brands/        brands         (directory + brand profile)
@@ -104,6 +106,7 @@ android/
     features/charts/        charts
     features/around/        around
     features/notifications/ notifications
+    features/feedback/      feedback       (Send feedback; Docs/activity.md)
     features/liveactivity/  live-activity  (Android: ongoing order notification, if built)
   app/src/test/java/space/yardstore/app/features/<folder>/   that feature's owner
   Docs/<folder>.md                                           that feature's owner
@@ -301,7 +304,10 @@ Components (`designsystem/components/`, trailing lambda = action):
 - `EmptyState(title, modifier, message, icon, actionTitle) { action }`, `EmptyState.Error(error) { retry() }`, `EmptyState.Error(message = …) { }`, `EmptyState.SignedOut(message) { signIn() }`
 - `Toast`, `ToastView`, `YardToastHost(center) { }` (root and route sheet already host)
 - `QuantityStepper(value, modifier, range = 0..10, isBusy) { newQty -> }`
+- `Modifier.countsAsPlaceholder()` on a screen's loading state that isn't drawn with `Skeleton` (Docs/quality.md); `Skeleton(…, isContent = false)` for a photo
+- `Modifier.fastTapsAreFine()` on a new stepper, slider, gallery or map: many fast taps are normal there (Docs/quality.md)
 - `Card(modifier, padding = 16.dp, background) { }`, `Modifier.yardCard()`, `Modifier.yardScreenBackground()`, `YardDivider()`
+- `YardTextArea(…)`: a multi-line field (label, limit, count near it, error). A new kind of product card also needs `Modifier.seenCard(product.id)`, and a list of pieces `withoutNotForMe(list)` (Docs/activity.md)
 - `SettingsRow(title, icon, modifier, value, tint, showsChevron) { optional accessory }`, `YardSwitch(checked, onCheckedChange)`
 - `YardSheet(onDismissRequest, skipPartiallyExpanded = false, presentAsDialogOnWide = false) { YardSheetHeader(title, subtitle) { close } … }`; `YardDialogSheet(onDismissRequest, maxWidth = 560.dp) { }` (centered dialog surface for wide windows)
 - `AdaptiveContent(modifier, maxWidth = LocalYardWindow.current.contentMaxWidth) { }`, `Modifier.adaptiveContentWidth()`, `ListDetailLayout(list = { }, detail = { }, twoPane = isExpanded)` — see **Tablet & large screens**

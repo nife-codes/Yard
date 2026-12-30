@@ -106,6 +106,7 @@ struct RemoteImage<Placeholder: View>: View {
 
     @State private var image: UIImage?
     @State private var failed: Bool = false
+    @Environment(\.yard) private var yard
 
     init(url: URL?, contentMode: ContentMode = .fill, maxPixelSize: CGFloat = 1200, @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.url = url
@@ -127,11 +128,13 @@ struct RemoteImage<Placeholder: View>: View {
                             .transition(.opacity)
                     } else if failed || url == nil {
                         ZStack {
-                            Color.yard.surface2
+                            yard.surface2
                             placeholder()
                         }
                     } else {
                         Skeleton(cornerRadius: 0)
+                            // The screen is there when its words are: a photo comes when it comes.
+                            .environment(\.screenSlot, nil)
                     }
                 }
             }
@@ -159,16 +162,22 @@ struct RemoteImage<Placeholder: View>: View {
         } catch {
             guard !Task.isCancelled else { return }
             failed = true
+            QualityRecorder.shared.photoFailed(error)
         }
     }
 }
 
 /// The default failure placeholder: a muted photo glyph.
 struct RemoteImageFallback: View {
+    @Environment(\.yardIconSet) private var iconSet
+    @Environment(\.yard) private var yard
+
+    init() {}
+
     var body: some View {
-        Image(systemName: "photo")
+        YardGlyphView(glyph: iconSet == .yard ? .icon(.image) : .symbol("photo"), size: 22)
             .font(.system(size: 20, weight: .regular))
-            .foregroundStyle(Color.yard.ink3)
+            .foregroundStyle(yard.ink3)
     }
 }
 

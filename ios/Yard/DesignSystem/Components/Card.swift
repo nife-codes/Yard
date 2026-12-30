@@ -7,10 +7,11 @@ import SwiftUI
 ///   anyView.yardCard()                          // the same look as a modifier
 struct Card<Content: View>: View {
     var padding: CGFloat = Spacing.l
-    var background: Color = Color.yard.surface
+    /// Nil: `surface`.
+    var background: Color? = nil
     @ViewBuilder let content: () -> Content
 
-    init(padding: CGFloat = Spacing.l, background: Color = Color.yard.surface, @ViewBuilder content: @escaping () -> Content) {
+    init(padding: CGFloat = Spacing.l, background: Color? = nil, @ViewBuilder content: @escaping () -> Content) {
         self.padding = padding
         self.background = background
         self.content = content
@@ -24,20 +25,38 @@ struct Card<Content: View>: View {
     }
 }
 
-extension View {
-    /// Card chrome: `surface` fill, 20pt continuous corners, hairline border.
-    func yardCard(background: Color = Color.yard.surface, radius: CGFloat = Radius.card) -> some View {
-        self
-            .background(background, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+private struct YardCardModifier: ViewModifier {
+    let background: Color?
+    let radius: CGFloat
+    @Environment(\.yard) private var yard
+
+    func body(content: Content) -> some View {
+        content
+            .background(background ?? yard.surface, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(Color.yard.line, lineWidth: 1)
+                    .strokeBorder(yard.line, lineWidth: 1)
             )
+    }
+}
+
+private struct YardScreenFill: View {
+    @Environment(\.yard) private var yard
+
+    var body: some View {
+        yard.bg.ignoresSafeArea()
+    }
+}
+
+extension View {
+    /// Card chrome: `surface` fill, 20pt continuous corners, hairline border.
+    func yardCard(background: Color? = nil, radius: CGFloat = Radius.card) -> some View {
+        modifier(YardCardModifier(background: background, radius: radius))
     }
 
     /// The app background, full-bleed (use on every screen's root).
     func yardScreenBackground() -> some View {
-        background(Color.yard.bg.ignoresSafeArea())
+        background(YardScreenFill())
     }
 }
 
@@ -54,24 +73,38 @@ extension View {
 /// accessory is given.
 struct SettingsRow<Accessory: View>: View {
     let title: String
-    let systemImage: String
+    let glyph: YardGlyph
     var value: String? = nil
     var tint: Color = Color.yard.ink
     var showsChevron: Bool = true
     @ViewBuilder let accessory: () -> Accessory
 
     init(_ title: String, systemImage: String, value: String? = nil, tint: Color = Color.yard.ink, showsChevron: Bool = true, @ViewBuilder accessory: @escaping () -> Accessory) {
+        self.init(title, glyph: .symbol(systemImage), value: value, tint: tint, showsChevron: showsChevron, accessory: accessory)
+    }
+
+    init(_ title: String, icon: YardIcon, value: String? = nil, tint: Color = Color.yard.ink, showsChevron: Bool = true, @ViewBuilder accessory: @escaping () -> Accessory) {
+        self.init(title, glyph: .icon(icon), value: value, tint: tint, showsChevron: showsChevron, accessory: accessory)
+    }
+
+    private init(_ title: String, glyph: YardGlyph, value: String?, tint: Color, showsChevron: Bool, accessory: @escaping () -> Accessory) {
         self.title = title
-        self.systemImage = systemImage
+        self.glyph = glyph
         self.value = value
         self.tint = tint
         self.showsChevron = showsChevron
         self.accessory = accessory
     }
 
+    /// The chevron follows the row's own icon set.
+    private var chevron: YardGlyph {
+        if case .icon = glyph { return .icon(.caretRightBold) }
+        return .symbol("chevron.right")
+    }
+
     var body: some View {
         HStack(spacing: Spacing.m) {
-            Image(systemName: systemImage)
+            YardGlyphView(glyph: glyph, size: 20)
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(tint)
                 .frame(width: 36, height: 36)
@@ -88,7 +121,7 @@ struct SettingsRow<Accessory: View>: View {
             }
             accessory()
             if showsChevron && Accessory.self == EmptyView.self {
-                Image(systemName: "chevron.right")
+                YardGlyphView(glyph: chevron, size: 14)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.yard.ink3)
             }
@@ -103,6 +136,10 @@ struct SettingsRow<Accessory: View>: View {
 extension SettingsRow where Accessory == EmptyView {
     init(_ title: String, systemImage: String, value: String? = nil, tint: Color = Color.yard.ink, showsChevron: Bool = true) {
         self.init(title, systemImage: systemImage, value: value, tint: tint, showsChevron: showsChevron) { EmptyView() }
+    }
+
+    init(_ title: String, icon: YardIcon, value: String? = nil, tint: Color = Color.yard.ink, showsChevron: Bool = true) {
+        self.init(title, icon: icon, value: value, tint: tint, showsChevron: showsChevron) { EmptyView() }
     }
 }
 

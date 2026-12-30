@@ -37,7 +37,10 @@ Navigation: one `NavHost` per tab (type-safe `@Serializable` routes; each tab's 
 back handlers are detached). `router.present(route)` shows a `YardSheet` with its own `NavHost`
 (so the sheet's screen gets its own ViewModel scope) and toast host. Pushes requested for a tab that
 has not been opened yet are queued and replayed. Android back pops the current tab; on a non-Home
-tab root it returns to Home first. Push/pop animate like iOS (slide from the right).
+tab root it returns to Home first. Push/pop animate like iOS (slide from the right). `router.depth`
+(tab bar, Search's field, the bag's reload) is read from the tab's own stack each time, never counted
+in an `OnDestinationChangedListener`: the library calls those before it hands out the new stack.
+`RouterStackTest` guards it with the whole app.
 
 Large screens: `designsystem/YardWindow.kt` (`YardWidthClass` / `YardHeightClass` with Material
 breakpoints 600/840 and 480/900dp, `YardWindow` with `isWide`, `isExpanded`, `gridColumns` 2/3/4,
@@ -149,3 +152,30 @@ encoding, body encoding, error envelope, decoding errors, cookie persistence).
 - `YardCrossfade` is now wired on Home, Product, Brand profile, Inbox, Notifications, Orders list and Order detail
   (skeleton → content / error / empty), keyed on the screen's phase so live updates inside a loaded screen never fade.
 - `Shopper.photoSrc` (`/api/session`) and `SessionStore.preview(signedIn, photoSrc)` for the profile photo (you.md).
+
+## Session at launch (Dec 2026)
+
+- `SessionStore.refresh()` treats only a 2xx answer that carries `shopper` as an answer: `shopper: null` is signed
+  out (`isConfirmedSignedOut`). A failed read (timeout, offline, 5xx, a proxy's 502, an empty or foreign 2xx body)
+  keeps an earlier answer; with none yet (a cold launch while the server restarts) `hasLoaded` stays false, so
+  screens show their loading state, never "signed out", and the store tries again after 1, 2, 4, 8 and 15 s
+  (`SessionRetry`, pure). The retries stop on an answer, a sign-in (`didSignIn`) or a sign-out; after the last try
+  `hasLoaded` turns true as before. Checkout opens sign-in by itself only on `isConfirmedSignedOut`. A read that
+  was still out when the shopper signed in or out is dropped (its answer is about the old cookie). Wishlist and
+  Following, like Inbox and Orders, show their skeleton while `hasLoaded` is false and the sign-in invite after.
+- `RootView` loads the shopper's data (bag, follows, saved) only once the first answer is in: its key is "pending"
+  until `hasLoaded`, then the shopper id or "signed-out". At launch the session is read first, then the bag, so
+  no bag request is cancelled by the session's answer (a cancelled request could drop the server's renewed
+  session cookie). Tests: `core/SessionStoreTest.kt`.
+- `SlideToComplete` opt-ins (defaults unchanged for Studio and the seller application): `celebrate`, `idleHint`,
+  `accessibilityLabel`, `longPressCompletes`, `locksWhenDisabled` + `onLockedClick` (bag.md › Slide to pay).
+  `YardHaptics.impact()` is a plain medium click (`VIRTUAL_KEY`) for a slide that hands off to work.
+
+## Activity (Dec 2026)
+
+- `core/activity/` ([activity.md](activity.md)): one `ActivityCenter` in `AppContainer` (`LocalActivityCenter`), an
+  `ActivityPlaceHost` around every tab root and route, `Modifier.seenCard(productId)` on product cards,
+  `withoutNotForMe(list)` on lists of pieces, `Context.openShareSheet(intent) { shared }` for sharing a piece or a brand.
+- `YardTextArea` (designsystem/components): a multi-line field with a label, a limit, a count near it and an error.
+- `APIClient.sendAttested` adds `X-Yard-Attest` to a request that doesn't always need it (signed-out feedback).
+- `Session.admin`: that Yard's own team is signed in on this device, nothing more.

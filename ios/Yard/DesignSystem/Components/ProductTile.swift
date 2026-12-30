@@ -8,7 +8,8 @@ import SwiftUI
 ///       .buttonStyle(PressableButtonStyle())
 ///
 /// Needs `SavedStore`, `SessionStore`, `Router` and `ToastCenter` in the environment (the root
-/// injects them; previews use `.yardPreviewEnvironment()`).
+/// injects them; previews use `.yardPreviewEnvironment()`). Takes a shop's own colours on its pages.
+/// On a screen with `.activityScreen(_:)`, half of it on screen for a second counts as seen.
 @MainActor
 struct ProductTile: View {
     let product: Product
@@ -31,6 +32,7 @@ struct ProductTile: View {
     @Environment(Router.self) private var router
     @Environment(ToastCenter.self) private var toast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yard) private var yard
 
     init(product: Product, showsBrand: Bool = true, showsPrice: Bool = true, showsSaveButton: Bool = true, maxPixelSize: CGFloat = 700) {
         self.product = product
@@ -52,12 +54,12 @@ struct ProductTile: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(product.title)
                     .font(.yardCallout.weight(.semibold))
-                    .foregroundStyle(Color.yard.ink)
+                    .foregroundStyle(yard.ink)
                     .lineLimit(1)
                 if showsBrand, let brand = product.brand {
                     Text(brand.name)
                         .font(.yardCaption)
-                        .foregroundStyle(Color.yard.ink2)
+                        .foregroundStyle(yard.ink2)
                         .lineLimit(1)
                 }
                 if showsPrice {
@@ -67,6 +69,7 @@ struct ProductTile: View {
             .padding(.horizontal, 4)
         }
         .contentShape(Rectangle())
+        .countsAsSeen(product.id)
         .accessibilityElement(children: .combine)
     }
 
@@ -102,7 +105,7 @@ struct ProductTile: View {
         } label: {
             Image(systemName: isSaved ? "heart.fill" : "heart")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(isSaved ? Color.yard.danger : Color.yard.ink)
+                .foregroundStyle(isSaved ? yard.danger : yard.ink)
                 .contentTransition(.symbolEffect(.replace))
                 .symbolEffect(.bounce, value: reduceMotion ? false : isSaved)
                 .frame(width: 30, height: 30)

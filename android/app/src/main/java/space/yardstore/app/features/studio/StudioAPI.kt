@@ -1,6 +1,9 @@
 package space.yardstore.app.features.studio
 
+import kotlinx.serialization.json.JsonObject
 import space.yardstore.app.core.Config
+import space.yardstore.app.core.models.ShopColours
+import space.yardstore.app.core.models.ShopPalette
 import space.yardstore.app.core.networking.HTTPMethod
 import space.yardstore.app.core.networking.MultipartPart
 import java.util.UUID
@@ -192,13 +195,62 @@ suspend fun StudioStore.markSupportRead(upToSeq: Int) {
 
 // endregion
 
+// region Shop colours
+
+private const val COLOURS = "/api/studio/storefront/colours"
+
+/** GET …/colours: the shop's colours now, whether it is live, and every look Yard offers. */
+suspend fun StudioStore.shopColours(): StudioShopColours = call { it.get(p(COLOURS)) }
+
+/** GET …/colours/preview: everything worked out from a pair of the seller's own (400 on a bad colour). */
+suspend fun StudioStore.previewShopColours(colours: ShopColours): ShopPalette? =
+    call { it.get<StudioShopColoursPreview>(p("$COLOURS/preview"), listOf("page" to colours.page, "main" to colours.main)) }.palette
+
+/**
+ * PUT …/colours (content.publish): only the colours change, on the live shop at once, never the
+ * seller's other unfinished edits. `colours: null` is sent as it is: it means a classic look.
+ */
+suspend fun StudioStore.saveShopColours(choice: ShopColoursChoice): StudioShopColoursSaved =
+    call { it.put(p(COLOURS), choice.body()) }
+
+/** The shop's cover from its live version, or its draft before the first publish; null without one. */
+suspend fun StudioStore.shopCover(): String? {
+    val shop = call { it.get<StudioStorefrontCover>(p("/api/studio/storefront")) }
+    val config = (shop.live ?: shop.draft)?.config ?: return null
+    // Read as the brand: before the shop is listed its uploaded cover is private.
+    val media = config.coverMediaId?.ifEmpty { null } ?: return config.coverUrl
+    return Config.url("${Config.mediaPath(media)}?as=brand")
+}
+
+// endregion
+
+// region Promo codes
+
+/** Any member may read them; owners and admins write. 404: an older server. */
+suspend fun StudioStore.promoCodes(): StudioPromoCodesPage = call { it.get(p("/api/studio/promotions")) }
+
+suspend fun StudioStore.createPromoCode(body: JsonObject): StudioPromoCode =
+    call { it.post<StudioPromoCodeResponse>(p("/api/studio/promotions"), body) }.promotion
+
+/** Only what [body] has changes. */
+suspend fun StudioStore.updatePromoCode(id: String, body: JsonObject): StudioPromoCode =
+    call { it.patch<StudioPromoCodeResponse>(p("/api/studio/promotions/${enc(id)}"), body) }.promotion
+
+suspend fun StudioStore.deletePromoCode(id: String) =
+    call { it.send(HTTPMethod.DELETE, p("/api/studio/promotions/${enc(id)}")) }
+
+suspend fun StudioStore.collections(): List<StudioCollection> =
+    call { it.get<StudioCollectionsPage>(p("/api/studio/catalog/collections")) }.collections
+
+// endregion
+
 // region Settings
 
 suspend fun StudioStore.notificationSettings(): StudioNotificationSettings =
     call { it.get(p("/api/studio/settings/notifications")) }
 
-suspend fun StudioStore.saveNotificationSettings(push: StudioPushChoices): StudioNotificationSettings =
-    call { it.put(p("/api/studio/settings/notifications"), StudioNotificationSettings(push)) }
+suspend fun StudioStore.saveNotificationSettings(settings: StudioNotificationSettings): StudioNotificationSettings =
+    call { it.put(p("/api/studio/settings/notifications"), settings) }
 
 suspend fun StudioStore.testPush(): StudioPushTest = call { it.post(p("/api/studio/push/test")) }
 

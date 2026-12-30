@@ -15,6 +15,7 @@ import kotlinx.serialization.serializerOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.CookieJar
+import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -53,7 +54,7 @@ typealias Query = List<Pair<String, String?>>
  *
  * - Base URL: [Config.baseUrl]; pass paths like `"/api/catalog/products"`.
  * - Headers: `X-Yard-Client: 2` on every request ([CLIENT_VERSION]: this app prices the service
- *   fee, VAT and live courier delivery; the server keeps apps sending `1` on the old totals);
+ *   fee, any VAT and live courier delivery; the server keeps apps sending `1` on the old totals);
  *   `Origin` + `Content-Type: application/json` on every non-GET (the server's CSRF rule).
  * - Cookies: a persistent [CookieJar] ([PersistentCookieJar]), so the session cookie (`yard_s`)
  *   survives restarts.
@@ -70,10 +71,17 @@ typealias Query = List<Pair<String, String?>>
  * or a raw JSON `String`.
  */
 class APIClient(
-    /** The configured OkHttp client (cookies + `X-Yard-Client`); share it for images/uploads. */
-    val http: OkHttpClient,
+    http: OkHttpClient,
     val json: Json = YardJson,
 ) {
+    /** Hears about every request (core/quality). Installed by `AppContainer`; null in previews. */
+    @Volatile var watcher: RequestWatcher? = null
+
+    /** The configured OkHttp client (cookies + `X-Yard-Client`); share it for images/uploads. */
+    val http: OkHttpClient = http.newBuilder()
+        .eventListenerFactory { watcher?.let(::WatchedCall) ?: EventListener.NONE }
+        .build()
+
     companion object {
         private var instance: APIClient? = null
 
@@ -87,8 +95,8 @@ class APIClient(
 
         /**
          * The `X-Yard-Client` value every request carries. "2" = an app that shows and pays the buyer
-         * service fee and VAT and prices courier brands by the courier (src/lib/charges.ts,
-         * docs/SHIPPING.md); requests with "1" (older apps) get no fee or VAT.
+         * service fee (and VAT, when the server has a rate) and prices courier brands by the courier
+         * (src/lib/charges.ts, docs/SHIPPING.md); requests with "1" (older apps) get neither.
          */
         const val CLIENT_VERSION = "2"
 
@@ -170,11 +178,22 @@ class APIClient(
     suspend fun data(method: HTTPMethod, path: String, query: Query = emptyList(), body: Any? = null): String =
         execute(attested(makeRequest(method, path, query, body)))
 
-    /** Adds `X-Yard-Attest` to a protected request when the attestor can make one; otherwise unchanged. */
-    suspend fun attested(request: Request): Request {
+    /**
+     * As [send], with `X-Yard-Attest` although the path isn't one that always carries it (feedback
+     * needs it only from someone signed out).
+     */
+    suspend fun sendAttested(method: HTTPMethod, path: String, body: Any? = null) {
+        execute(attested(makeRequest(method, path, body = body), always = true))
+    }
+
+    /**
+     * Adds `X-Yard-Attest` to a protected request (or, with [always], to any) when the attestor can
+     * make one; otherwise unchanged.
+     */
+    suspend fun attested(request: Request, always: Boolean = false): Request {
         val att = attestor ?: return request
         val path = request.url.encodedPath
-        if (!AppAttest.isProtected(request.method, path)) return request
+        if (!always && !AppAttest.isProtected(request.method, path)) return request
         val bytes = request.body?.let { b -> okio.Buffer().also { b.writeTo(it) }.readByteArray() } ?: ByteArray(0)
         val header = att.headerFor(request.method, path, bytes) ?: return request
         return request.newBuilder().header(AppAttest.HEADER, header).build()

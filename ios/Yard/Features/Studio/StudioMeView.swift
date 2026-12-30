@@ -2,8 +2,8 @@ import SwiftUI
 import UserNotifications
 import Observation
 
-/// Studio › Me: the brand (and brand picker), balance, payouts, inbox, Yard Support, share,
-/// notifications, Switch to shopping, Sign out.
+/// Studio › Me: the brand (and brand picker), balance, payouts, inbox, Yard Support, feedback, share, shop
+/// colours, shipping, promo codes, notifications, Switch to shopping, Sign out.
 @MainActor
 struct StudioMeView: View {
     @Environment(StudioStore.self) private var studio
@@ -15,8 +15,10 @@ struct StudioMeView: View {
     @State private var showsBrandPicker = false
     @State private var signingOut = false
     @State private var webPage: YouWebPage?
+    @State private var showsFeedback = false
     /// The add / change payout account flow (owner only).
     @State private var editsPayoutAccount = false
+    @AppStorage(HiddenAmounts.storageKey) private var amountsHidden: Bool = false
 
     var body: some View {
         ScrollView {
@@ -33,48 +35,73 @@ struct StudioMeView: View {
                 StudioGroup("Shop") {
                     if studio.can(StudioPermission.inboxRead) {
                         Button { open(.inbox) } label: {
-                            SettingsRow("Inbox", systemImage: "bubble.left.and.bubble.right", value: studio.unreadCount > 0 ? "\(studio.unreadCount) unread" : nil)
+                            SettingsRow("Inbox", icon: .chatCircleDots, value: studio.unreadCount > 0 ? "\(studio.unreadCount) unread" : nil)
                         }
                         .buttonStyle(.plain)
                         divider
                     }
                     Button { open(.thread(.support)) } label: {
-                        SettingsRow("Yard Support", systemImage: "lifepreserver")
+                        SettingsRow("Yard Support", icon: .lifebuoy)
                     }
                     .buttonStyle(.plain)
                     divider
+                    if FeedbackSupport.shared.isSupported {
+                        Button {
+                            Haptics.selection()
+                            showsFeedback = true
+                        } label: {
+                            SettingsRow("Send feedback", icon: .chatText)
+                        }
+                        .buttonStyle(.plain)
+                        divider
+                    }
                     if let brand = studio.activeBrand {
                         ShareLink(item: Config.webURL("/brands/\(brand.handle)")) {
-                            SettingsRow("Share shop", systemImage: "square.and.arrow.up")
+                            SettingsRow("Share shop", icon: .export)
                         }
                         .buttonStyle(.plain)
                         divider
                     }
                     Button { open(.websitePieces) } label: {
-                        SettingsRow("New from your website", systemImage: "globe", value: studio.websitePieces > 0 ? "\(studio.websitePieces)" : nil)
+                        SettingsRow("New from your website", icon: .globeSimple, value: studio.websitePieces > 0 ? "\(studio.websitePieces)" : nil)
                     }
                     .buttonStyle(.plain)
                 }
                 StudioGroup("Settings") {
+                    if canPublishShop {
+                        Button { open(.shopColours) } label: {
+                            SettingsRow("Shop colours", icon: .palette)
+                        }
+                        .buttonStyle(.plain)
+                        divider
+                    }
                     Button { open(.shipping) } label: {
-                        SettingsRow("Shipping", systemImage: "truck.box")
+                        SettingsRow("Shipping", icon: .truck)
                     }
                     .buttonStyle(.plain)
                     divider
+                    // Only once the server says it has them.
+                    if StudioPromoCodesSupport.shared.isThere == true {
+                        Button { open(.promoCodes) } label: {
+                            SettingsRow("Promo codes", icon: .tag)
+                        }
+                        .buttonStyle(.plain)
+                        divider
+                    }
                     Button { open(.notificationSettings) } label: {
-                        SettingsRow("Notifications", systemImage: "bell.badge")
+                        SettingsRow("Notifications", icon: .bell)
                     }
                     .buttonStyle(.plain)
                     divider
                     Button {
                         webPage = YouWebPage(url: Config.webURL("/studio"))
                     } label: {
-                        SettingsRow("Studio on the web", systemImage: "safari")
+                        SettingsRow("Studio on the web", icon: .arrowSquareOut)
                     }
                     .buttonStyle(.plain)
                 }
                 VStack(spacing: Spacing.s) {
-                    YardButton("Switch to shopping", systemImage: "bag", style: .inverted) {
+                    YardButton("Switch to shopping", icon: .shoppingBag, style: .inverted) {
                         Haptics.impact(.medium)
                         studio.enterShopping()
                     }
@@ -92,6 +119,7 @@ struct StudioMeView: View {
         .toolbar(.hidden, for: .navigationBar)
         .refreshable { await loadPayouts() }
         .task(id: "\(studio.activeBrandId ?? "")|\(studio.dataVersion)") { await loadPayouts() }
+        .task(id: studio.activeBrandId) { await StudioPromoCodesSupport.shared.ask(studio: studio) }
         .sheet(isPresented: $showsBrandPicker) {
             StudioBrandPicker()
                 .yardSheet(detents: [.medium, .large])
@@ -101,8 +129,13 @@ struct StudioMeView: View {
             StudioPayoutAccountView(existing: payouts?.account) { _ in
                 toast.show("Payout account saved", style: .success)
             }
+            .yardToastHost(toast)
         }
         .youWebPage($webPage)
+        .sheet(isPresented: $showsFeedback) {
+            SendFeedbackSheet(studio: studio)
+                .yardToastHost(toast)
+        }
     }
 
     /// Only the owner adds or changes where payouts go (the server enforces it too).
@@ -136,6 +169,12 @@ struct StudioMeView: View {
         }
     }
 
+    /// Only once the brand session says so (the row never flashes for someone who can't change them).
+    private var canPublishShop: Bool {
+        guard let profile = studio.profile, profile.brand.id == studio.activeBrandId else { return false }
+        return profile.can(StudioPermission.contentPublish)
+    }
+
     private func brandHeader(_ brand: ShopperBrand) -> some View {
         HStack(spacing: Spacing.m) {
             StudioBrandMark(brand: brand, size: 56, sessionOpen: studio.profile != nil)
@@ -157,7 +196,7 @@ struct StudioMeView: View {
                     Haptics.selection()
                     showsBrandPicker = true
                 } label: {
-                    Label("Switch", systemImage: "arrow.left.arrow.right")
+                    Label { Text("Switch") } icon: { YardIconView(.arrowsLeftRight, size: 16, scalesWithText: true) }
                         .font(.yardCaptionEmphasis)
                         .foregroundStyle(Color.yard.ink)
                         .padding(.horizontal, Spacing.m)
@@ -172,56 +211,17 @@ struct StudioMeView: View {
         .yardCard()
     }
 
-    @ViewBuilder
     private var balanceCard: some View {
-        StudioInkCard {
-            VStack(alignment: .leading, spacing: Spacing.m) {
-                HStack {
-                    Text("Available balance")
-                        .font(.yardCallout.weight(.semibold))
-                        .foregroundStyle(Color.yard.onPhoto.opacity(0.7))
-                    Spacer()
-                    Button {
-                        open(.payouts)
-                    } label: {
-                        Text("Payouts")
-                            .font(.yardCaptionEmphasis)
-                            .foregroundStyle(Color.yard.onAcid)
-                            .padding(.horizontal, Spacing.m)
-                            .frame(height: 30)
-                            .background(Color.yard.acid, in: Capsule())
-                    }
-                    .buttonStyle(PressableButtonStyle(scale: Motion.pressScale))
-                }
-                if let balance = payouts?.balance {
-                    Text(Formatters.price(minor: balance.availableMinor, currency: balance.currency))
-                        .font(.system(size: 40, weight: .black).width(.compressed))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.yard.onPhoto)
-                        .contentTransition(.numericText())
-                    HStack(spacing: Spacing.l) {
-                        miniStat("Pending", Formatters.price(minor: balance.pendingMinor, currency: balance.currency))
-                        miniStat("In payout", Formatters.price(minor: balance.inPayoutMinor, currency: balance.currency))
-                        if balance.reserveMinor > 0 {
-                            miniStat("Reserve", Formatters.price(minor: balance.reserveMinor, currency: balance.currency))
-                        }
-                    }
-                } else if let data = payouts, !data.currency.isEmpty {
-                    // No balance yet: nothing has been earned.
-                    Text(Formatters.price(minor: 0, currency: data.currency))
-                        .font(.system(size: 40, weight: .black).width(.compressed))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.yard.onPhoto)
-                } else if let error = payoutsError {
-                    Text(error)
-                        .font(.yardCallout)
-                        .foregroundStyle(Color.yard.onPhoto.opacity(0.75))
-                } else if payouts == nil {
-                    Skeleton(cornerRadius: 6).frame(width: 160, height: 36).opacity(0.3)
-                }
-                if let data = payouts {
-                    payoutAccountSection(data)
-                }
+        StudioBalanceCard(
+            balance: payouts?.balance,
+            // No balance yet: nothing has been earned.
+            emptyCurrency: payouts?.currency,
+            error: payoutsError,
+            amountsHidden: $amountsHidden,
+            onPayouts: { open(.payouts) }
+        ) {
+            if let data = payouts {
+                payoutAccountSection(data)
             }
         }
     }
@@ -250,11 +250,11 @@ struct StudioMeView: View {
                             .lineLimit(1)
                     }
                     if account.verified {
-                        Label("Verified", systemImage: "checkmark.seal.fill")
+                        Label { Text("Verified") } icon: { YardIconView(.sealCheckFill, size: 13, scalesWithText: true) }
                             .font(.yardMicro)
                             .foregroundStyle(Color.yard.acid)
                     } else {
-                        Label("Being checked", systemImage: "clock")
+                        Label { Text("Being checked") } icon: { YardIconView(.clock, size: 13, scalesWithText: true) }
                             .font(.yardMicro)
                             .foregroundStyle(Color.yard.onPhoto.opacity(0.6))
                     }
@@ -278,7 +278,7 @@ struct StudioMeView: View {
                 }
             }
             if let note = StudioPayoutAccountLogic.cooldownNote(until: account.cooldownDate ?? YardDate.parse(data.rules?.cooldownUntil)) {
-                Label(note, systemImage: "clock.arrow.circlepath")
+                Label { Text(note) } icon: { YardIconView(.clockCounterClockwise, size: 14, scalesWithText: true) }
                     .font(.yardCaption)
                     .foregroundStyle(Color.yard.onPhoto.opacity(0.65))
                     .fixedSize(horizontal: false, vertical: true)
@@ -291,8 +291,7 @@ struct StudioMeView: View {
                 openPayoutAccount()
             } label: {
                 HStack(spacing: Spacing.m) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .bold))
+                    YardIconView(.plusBold, size: 18)
                         .foregroundStyle(Color.yard.onAcid)
                         .frame(width: 40, height: 40)
                         .background(Color.yard.acid, in: Circle())
@@ -306,8 +305,7 @@ struct StudioMeView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: Spacing.s)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
+                    YardIconView(.caretRightBold, size: 14)
                         .foregroundStyle(Color.yard.onPhoto.opacity(0.5))
                 }
                 .contentShape(Rectangle())
@@ -319,21 +317,10 @@ struct StudioMeView: View {
     }
 
     private var payoutOwnerOnlyLine: some View {
-        Label("Only the owner can change where payouts go", systemImage: "lock.fill")
+        Label { Text("Only the owner can change where payouts go") } icon: { YardIconView(.lockSimple, size: 14, scalesWithText: true) }
             .font(.yardCaption)
             .foregroundStyle(Color.yard.onPhoto.opacity(0.6))
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func miniStat(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.yardCaption)
-                .foregroundStyle(Color.yard.onPhoto.opacity(0.6))
-            Text(value)
-                .font(.yardCallout.weight(.semibold))
-                .foregroundStyle(Color.yard.onPhoto)
-        }
     }
 
     private func signOut() {
@@ -345,6 +332,106 @@ struct StudioMeView: View {
             signingOut = false
             toast.show("Signed out")
         }
+    }
+}
+
+/// Me's balance card, without the store (the snapshot tests draw it): the available balance with the
+/// eye beside its label, pending / in payout / reserve, then `footer` (the payout account).
+struct StudioBalanceCard<Footer: View>: View {
+    let balance: StudioBalance?
+    /// Set once the payouts loaded: with no balance yet the card shows zero in this currency.
+    let emptyCurrency: String?
+    let error: String?
+    @Binding var amountsHidden: Bool
+    let onPayouts: () -> Void
+    let footer: Footer
+
+    init(
+        balance: StudioBalance?, emptyCurrency: String?, error: String?, amountsHidden: Binding<Bool>,
+        onPayouts: @escaping () -> Void, @ViewBuilder footer: () -> Footer
+    ) {
+        self.balance = balance
+        self.emptyCurrency = emptyCurrency
+        self.error = error
+        self._amountsHidden = amountsHidden
+        self.onPayouts = onPayouts
+        self.footer = footer()
+    }
+
+    var body: some View {
+        StudioInkCard {
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                HStack(spacing: Spacing.s) {
+                    Text("Available balance")
+                        .font(.yardCallout.weight(.semibold))
+                        .foregroundStyle(Color.yard.onPhoto.opacity(0.7))
+                    AmountsEyeButton(hidden: $amountsHidden, color: Color.yard.onPhoto)
+                    Spacer(minLength: Spacing.s)
+                    Button(action: onPayouts) {
+                        Text("Payouts")
+                            .font(.yardCaptionEmphasis)
+                            .foregroundStyle(Color.yard.onAcid)
+                            .padding(.horizontal, Spacing.m)
+                            .frame(height: 30)
+                            .background(Color.yard.acid, in: Capsule())
+                            // A 44pt hit area around the 30pt pill.
+                            .padding(.vertical, 7)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle(scale: Motion.pressScale))
+                    .padding(.vertical, -7)
+                }
+                if let balance {
+                    StudioBalanceFigure(minor: balance.availableMinor, currency: balance.currency, hidden: amountsHidden)
+                    HStack(spacing: Spacing.l) {
+                        miniStat("Pending", balance.pendingMinor, balance.currency)
+                        miniStat("In payout", balance.inPayoutMinor, balance.currency)
+                        if balance.reserveMinor > 0 {
+                            miniStat("Reserve", balance.reserveMinor, balance.currency)
+                        }
+                    }
+                } else if let emptyCurrency, !emptyCurrency.isEmpty {
+                    StudioBalanceFigure(minor: 0, currency: emptyCurrency, hidden: amountsHidden)
+                } else if let error {
+                    Text(error)
+                        .font(.yardCallout)
+                        .foregroundStyle(Color.yard.onPhoto.opacity(0.75))
+                } else if emptyCurrency == nil {
+                    Skeleton(cornerRadius: 6).frame(width: 160, height: 36).opacity(0.3)
+                }
+                footer
+            }
+        }
+    }
+
+    private func miniStat(_ title: String, _ minor: Int, _ currency: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.yardCaption)
+                .foregroundStyle(Color.yard.onPhoto.opacity(0.6))
+            HideableAmount(amount: Formatters.price(minor: minor, currency: currency), hidden: amountsHidden)
+                .font(.yardCallout.weight(.semibold))
+                .foregroundStyle(Color.yard.onPhoto)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The big available balance of an ink card, or its blurred decoy.
+private struct StudioBalanceFigure: View {
+    let minor: Int
+    let currency: String
+    let hidden: Bool
+
+    var body: some View {
+        HideableAmount(amount: Formatters.price(minor: minor, currency: currency), hidden: hidden, blur: HiddenAmounts.largeBlur)
+            .font(.system(size: 40, weight: .black).width(.compressed))
+            .monospacedDigit()
+            .foregroundStyle(Color.yard.onPhoto)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
     }
 }
 
@@ -378,7 +465,7 @@ struct StudioBrandPicker: View {
                                 }
                                 Spacer()
                                 if brand.id == studio.activeBrandId {
-                                    Image(systemName: "checkmark.circle.fill")
+                                    YardIconView(.checkCircleFill, size: 22)
                                         .foregroundStyle(Color.yard.studio)
                                 }
                             }
@@ -410,6 +497,7 @@ struct StudioPayoutsView: View {
     @State private var error: String?
     /// The add / change payout account flow (owner only).
     @State private var editsAccount = false
+    @AppStorage(HiddenAmounts.storageKey) private var amountsHidden: Bool = false
 
     private var canChangeAccount: Bool {
         StudioPayoutAccountLogic.canChangeAccount(role: studio.activeBrand?.role)
@@ -440,22 +528,10 @@ struct StudioPayoutsView: View {
             VStack(alignment: .leading, spacing: Spacing.l) {
                 if let data {
                     if let balance = data.balance {
-                        StudioInkCard {
-                            VStack(alignment: .leading, spacing: Spacing.s) {
-                                Text("Available")
-                                    .font(.yardCallout)
-                                    .foregroundStyle(Color.yard.onPhoto.opacity(0.7))
-                                Text(Formatters.price(minor: balance.availableMinor, currency: balance.currency))
-                                    .font(.system(size: 40, weight: .black).width(.compressed))
-                                    .foregroundStyle(Color.yard.onPhoto)
-                                Text("Pending \(Formatters.price(minor: balance.pendingMinor, currency: balance.currency)) · In payout \(Formatters.price(minor: balance.inPayoutMinor, currency: balance.currency))")
-                                    .font(.yardCaption)
-                                    .foregroundStyle(Color.yard.acid)
-                            }
-                        }
+                        StudioPayoutsBalanceCard(balance: balance, amountsHidden: $amountsHidden)
                     }
                     if let rules = data.rules, rules.onHold {
-                        Label(rules.holdReason ?? "Payouts are paused by Yard for now.", systemImage: "pause.circle.fill")
+                        Label { Text(rules.holdReason ?? "Payouts are paused by Yard for now.") } icon: { YardIconView(.pauseCircleFill, size: 20, scalesWithText: true) }
                             .font(.yardCallout)
                             .foregroundStyle(Color.yard.danger)
                             .fixedSize(horizontal: false, vertical: true)
@@ -465,36 +541,36 @@ struct StudioPayoutsView: View {
                             payoutBankRow(account)
                             Divider().overlay(Color.yard.line).padding(.leading, 60)
                             if let name = account.accountName, !name.isEmpty {
-                                SettingsRow(name, systemImage: "person.text.rectangle", showsChevron: false)
+                                SettingsRow(name, icon: .identificationCard, showsChevron: false)
                                 Divider().overlay(Color.yard.line).padding(.leading, 60)
                             }
-                            SettingsRow(account.verified ? "Verified" : "Being checked", systemImage: account.verified ? "checkmark.seal" : "clock", showsChevron: false)
+                            SettingsRow(account.verified ? "Verified" : "Being checked", icon: account.verified ? .sealCheck : .clock, showsChevron: false)
                             Divider().overlay(Color.yard.line).padding(.leading, 60)
                             if canChangeAccount {
                                 Button {
                                     Haptics.selection()
                                     editsAccount = true
                                 } label: {
-                                    SettingsRow("Change payout account", systemImage: "arrow.left.arrow.right")
+                                    SettingsRow("Change payout account", icon: .arrowsLeftRight)
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                SettingsRow("Only the owner can change where payouts go", systemImage: "lock", tint: Color.yard.ink2, showsChevron: false)
+                                SettingsRow("Only the owner can change where payouts go", icon: .lockSimple, tint: Color.yard.ink2, showsChevron: false)
                             }
                         } else if canChangeAccount {
                             Button {
                                 Haptics.selection()
                                 editsAccount = true
                             } label: {
-                                SettingsRow("Add a payout account", systemImage: "plus.circle")
+                                SettingsRow("Add a payout account", icon: .plusCircle)
                             }
                             .buttonStyle(.plain)
                         } else {
-                            SettingsRow("Only the owner can add a payout account", systemImage: "lock", tint: Color.yard.ink2, showsChevron: false)
+                            SettingsRow("Only the owner can add a payout account", icon: .lockSimple, tint: Color.yard.ink2, showsChevron: false)
                         }
                     }
                     if let account = data.account, let note = StudioPayoutAccountLogic.cooldownNote(until: account.cooldownDate ?? YardDate.parse(data.rules?.cooldownUntil)) {
-                        Label(note, systemImage: "clock.arrow.circlepath")
+                        Label { Text(note) } icon: { YardIconView(.clockCounterClockwise, size: 14, scalesWithText: true) }
                             .font(.yardCaption)
                             .foregroundStyle(Color.yard.ink2)
                             .fixedSize(horizontal: false, vertical: true)
@@ -510,7 +586,7 @@ struct StudioPayoutsView: View {
                             ForEach(data.payouts) { payout in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(payout.amount)
+                                        HideableAmount(amount: payout.amount, hidden: amountsHidden)
                                             .font(.yardBodyEmphasis)
                                             .foregroundStyle(Color.yard.ink)
                                         if let date = YardDate.parse(payout.paidAt ?? payout.requestedAt) {
@@ -549,6 +625,7 @@ struct StudioPayoutsView: View {
                 toast.show("Payout account saved", style: .success)
                 Task { @MainActor in await load() }
             }
+            .yardToastHost(toast)
         }
     }
 
@@ -564,56 +641,91 @@ struct StudioPayoutsView: View {
     }
 }
 
+/// The Payouts screen's balance card, without the store.
+struct StudioPayoutsBalanceCard: View {
+    let balance: StudioBalance
+    @Binding var amountsHidden: Bool
+
+    private var pending: String { "Pending \(Formatters.price(minor: balance.pendingMinor, currency: balance.currency))" }
+    private var inPayout: String { "In payout \(Formatters.price(minor: balance.inPayoutMinor, currency: balance.currency))" }
+
+    var body: some View {
+        StudioInkCard {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                HStack(spacing: Spacing.s) {
+                    Text("Available")
+                        .font(.yardCallout)
+                        .foregroundStyle(Color.yard.onPhoto.opacity(0.7))
+                    AmountsEyeButton(hidden: $amountsHidden, color: Color.yard.onPhoto)
+                }
+                StudioBalanceFigure(minor: balance.availableMinor, currency: balance.currency, hidden: amountsHidden)
+                ViewThatFits(in: .horizontal) {
+                    HideableAmountLine(text: "\(pending) · \(inPayout)", hidden: amountsHidden)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HideableAmountLine(text: pending, hidden: amountsHidden)
+                        HideableAmountLine(text: inPayout, hidden: amountsHidden)
+                    }
+                }
+                .font(.yardCaption)
+                .foregroundStyle(Color.yard.acid)
+            }
+        }
+    }
+}
+
 // MARK: - Notification settings
 
-/// Studio › Notifications: the four push switches (per person and brand) and a test push.
+/// Studio › Notifications: the four push switches and "New orders by email" (per person and brand),
+/// and a test push. While they are off for the app a card says so; "Turn on" does what Home's banner
+/// does (`YardPushCenter.turnOn`), and the card goes by itself once they are on.
 @MainActor
 struct StudioNotificationSettingsView: View {
     @Environment(StudioStore.self) private var studio
     @Environment(ToastCenter.self) private var toast
 
-    @State private var prefs: StudioPushPrefs?
+    @State private var prefs: StudioPushPrefsEnvelope?
     @State private var error: String?
     @State private var testing = false
-    @State private var systemAllowed = true
+
+    private let push = YardPushCenter.shared
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.l) {
-                if !systemAllowed {
+                if StudioNotificationsRule.isOff(push.systemStatus) {
                     VStack(alignment: .leading, spacing: Spacing.s) {
                         Text("Notifications are off for Yard on this iPhone.")
                             .font(.yardBodyEmphasis)
                             .foregroundStyle(Color.yard.ink)
-                        YardButton("Turn on", systemImage: "bell", style: .primary, size: .medium) {
-                            Task { @MainActor in
-                                if await NotificationsPermission.status() == .denied {
-                                    NotificationsPermission.openSystemSettings()
-                                } else {
-                                    systemAllowed = await NotificationsPermission.request()
-                                }
-                            }
+                        YardButton("Turn on", icon: .bellRinging, style: .primary, size: .medium) {
+                            Task { @MainActor in await push.turnOn() }
                         }
                     }
                     .padding(Spacing.l)
                     .yardCard()
                 }
                 if let prefs {
-                    StudioGroup("Push notifications") {
-                        toggle("New orders", "shippingbox", \.orders, prefs)
+                    // The email switch only from a server that has it.
+                    let hasEmail = prefs.push.ordersEmail != nil
+                    StudioGroup(hasEmail ? "Notifications" : "Push notifications") {
+                        toggle("New orders", .package, \.orders, prefs)
                         divider
-                        toggle("Messages", "bubble.left", \.messages, prefs)
+                        if hasEmail {
+                            toggle("New orders by email", .envelopeSimple, \.emailsOrders, prefs)
+                            divider
+                        }
+                        toggle("Messages", .chatCircleDots, \.messages, prefs)
                         divider
-                        toggle("Low stock", "exclamationmark.triangle", \.lowStock, prefs)
+                        toggle("Low stock", .warning, \.lowStock, prefs)
                         divider
-                        toggle("Payouts", "banknote", \.payouts, prefs)
+                        toggle("Payouts", .wallet, \.payouts, prefs)
                     }
                 } else if let error {
                     EmptyState.error(message: error) { await load() }
                 } else {
                     StudioRowsSkeleton(count: 2)
                 }
-                YardButton("Send a test notification", systemImage: "paperplane", style: .secondary, isLoading: testing) {
+                YardButton("Send a test notification", icon: .paperPlaneTilt, style: .secondary, isLoading: testing) {
                     test()
                 }
                 Text("Switches are yours alone and for this brand only.")
@@ -628,21 +740,17 @@ struct StudioNotificationSettingsView: View {
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         .yardTopChrome()
-        .task {
-            let status = await NotificationsPermission.status()
-            systemAllowed = status == .authorized || status == .provisional || status == .ephemeral
-            await load()
-        }
+        .task { await load() }
     }
 
     private var divider: some View {
         Divider().overlay(Color.yard.line).padding(.leading, 60)
     }
 
-    private func toggle(_ title: String, _ icon: String, _ key: WritableKeyPath<StudioPushPrefs, Bool>, _ current: StudioPushPrefs) -> some View {
-        SettingsRow(title, systemImage: icon) {
+    private func toggle(_ title: String, _ icon: YardIcon, _ key: WritableKeyPath<StudioPushPrefs, Bool>, _ current: StudioPushPrefsEnvelope) -> some View {
+        SettingsRow(title, icon: icon) {
             Toggle("", isOn: Binding(
-                get: { (prefs ?? current)[keyPath: key] },
+                get: { (prefs ?? current).push[keyPath: key] },
                 set: { value in save(key, value) }
             ))
             .labelsHidden()
@@ -664,7 +772,7 @@ struct StudioNotificationSettingsView: View {
     private func save(_ key: WritableKeyPath<StudioPushPrefs, Bool>, _ value: Bool) {
         guard var next = prefs else { return }
         let previous = next
-        next[keyPath: key] = value
+        next.push[keyPath: key] = value
         prefs = next
         Haptics.selection()
         Task { @MainActor in
@@ -685,7 +793,7 @@ struct StudioNotificationSettingsView: View {
             defer { testing = false }
             // Make sure this iPhone is registered as a Studio device first.
             if await NotificationsPermission.request() {
-                await YardPushCenter.shared.uploadTokenIfPossible()
+                await push.uploadTokenIfPossible()
             }
             do {
                 let result = try await studio.call { try await StudioAPI.testPush() }

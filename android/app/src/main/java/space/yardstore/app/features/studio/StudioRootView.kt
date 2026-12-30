@@ -33,21 +33,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Inventory2
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.automirrored.filled.ReceiptLong
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Inventory2
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -70,9 +60,19 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import space.yardstore.app.core.quality.LocalQualityPlace
+import space.yardstore.app.core.quality.QualityFront
+import space.yardstore.app.core.quality.QualityLayer
+import space.yardstore.app.core.quality.QualityPages
+import space.yardstore.app.core.quality.QualityPlace
+import space.yardstore.app.core.quality.rememberQualityScreen
+import space.yardstore.app.core.quality.sitePath
+import space.yardstore.app.designsystem.LocalYardGlyphs
 import space.yardstore.app.designsystem.Motion
 import space.yardstore.app.designsystem.Spacing
 import space.yardstore.app.designsystem.YardFonts
+import space.yardstore.app.designsystem.YardGlyphs
+import space.yardstore.app.designsystem.YardIcons
 import space.yardstore.app.designsystem.YardShapes
 import space.yardstore.app.designsystem.glassBackdropSource
 import space.yardstore.app.designsystem.or
@@ -88,13 +88,13 @@ import space.yardstore.app.designsystem.components.pressableClick
 import space.yardstore.app.designsystem.components.adaptiveContentWidth
 import space.yardstore.app.designsystem.components.YardFloatingTabBar
 
-/** Studio's tabs. Add is not a bar item: it opens Quick add over everything (Home's tile, Products' +). */
+/** Studio's tabs. Add is not a bar item: it opens Quick add over everything (Home's button, Products' +). */
 enum class StudioTab(val title: String, val icon: ImageVector, val selectedIcon: ImageVector) {
-    Home("Home", Icons.Outlined.Home, Icons.Filled.Home),
-    Orders("Orders", Icons.AutoMirrored.Outlined.ReceiptLong, Icons.AutoMirrored.Filled.ReceiptLong),
-    Add("Add", Icons.Filled.Add, Icons.Filled.Add),
-    Products("Products", Icons.Outlined.Inventory2, Icons.Filled.Inventory2),
-    Me("Me", Icons.Outlined.Person, Icons.Filled.Person),
+    Home("Home", YardIcons.House, YardIcons.HouseFill),
+    Orders("Orders", YardIcons.Package, YardIcons.PackageFill),
+    Add("Add", YardIcons.PlusBold, YardIcons.PlusBold),
+    Products("Products", YardIcons.SquaresFour, YardIcons.SquaresFourFill),
+    Me("Me", YardIcons.User, YardIcons.UserFill),
 }
 
 /** A screen pushed on a Studio tab. */
@@ -111,6 +111,12 @@ sealed interface StudioRoute {
     data object Shipping : StudioRoute
     /** Me › Shipping › Courier pickup (also from the readiness banner). */
     data object CourierPickup : StudioRoute
+    /** Me › Shop colours (members with content.publish). */
+    data object ShopColours : StudioRoute
+    /** Me › Promo codes (servers that have them). */
+    data object PromoCodes : StudioRoute
+    /** Me › Promo codes › a code, or a new one ([id] null). Owners and admins. */
+    data class PromoCode(val id: String?) : StudioRoute
 }
 
 /**
@@ -149,9 +155,28 @@ class StudioNav {
     var popping: Boolean by mutableStateOf(false)
         private set
 
+    /** The status bar's icons sit on Home's violet card (Home sets it while it scrolls). */
+    var heroUnderStatusBar: Boolean by mutableStateOf(false)
+
     fun stack(t: StudioTab): SnapshotStateList<StudioRoute> = stacks.getOrPut(t) { mutableStateListOf() }
     val top: StudioRoute? get() = stack(tab).lastOrNull()
     val depth: Int get() = stack(tab).size
+
+    /** The screen on top of [t]'s stack, or [depth] deep in it: one name for each spot, and the website's page for it. */
+    internal fun place(t: StudioTab, generation: Int, depth: Int = stack(t).size): QualityPlace {
+        val route = stack(t).getOrNull(depth - 1) ?: return QualityPlace("studio $generation $t", t.sitePath)
+        return QualityPlace("studio $generation $t $depth $route", route.sitePath)
+    }
+
+    internal val payoutAccountPlace: QualityPlace get() = QualityPlace("payout account $payoutAccountKey", QualityPages.PAYOUT_ACCOUNT)
+
+    /** What lies over the tabs, if anything does. */
+    internal val flow: QualityPlace?
+        get() = when {
+            showsPayoutAccount -> payoutAccountPlace
+            showsAdd -> QualityPlace("add", QualityPages.QUICK_ADD)
+            else -> null
+        }
 
     fun select(t: StudioTab) {
         if (t == StudioTab.Add) {
@@ -244,7 +269,16 @@ fun StudioRootView(nav: StudioNav = remember { StudioNav() }) {
         }
     }
 
-    CompositionLocalProvider(LocalStudioNav provides nav) {
+    val flow = nav.flow
+    val front = StudioFront((flow ?: nav.place(nav.tab, studio.generation)).key, coversTabs = flow != null)
+    DisposableEffect(front) {
+        studio.front = front
+        onDispose { if (studio.front == front) studio.front = null }
+    }
+    QualityFront(QualityLayer.Studio, rememberQualityScreen(nav.place(nav.tab, studio.generation)))
+    QualityFront(QualityLayer.StudioFlow, if (flow != null) rememberQualityScreen(flow) else null)
+
+    CompositionLocalProvider(LocalStudioNav provides nav, LocalYardGlyphs provides YardGlyphs.Studio) {
         val backdrop = rememberGlassBackdrop()
         var visited by remember { mutableStateOf(setOf(StudioTab.Home)) }
         LaunchedEffect(nav.tab) { visited = visited + nav.tab }
@@ -292,11 +326,17 @@ fun StudioRootView(nav: StudioNav = remember { StudioNav() }) {
             ) {
                 Box(Modifier.fillMaxSize().background(Color.yard.bg)) {
                     Box(Modifier.fillMaxSize().adaptiveContentWidth()) {
-                        key(studio.generation, nav.payoutAccountKey) { StudioPayoutAccountView(onClose = { nav.closePayoutAccount() }) }
+                        CompositionLocalProvider(LocalQualityPlace provides nav.payoutAccountPlace) {
+                            key(studio.generation, nav.payoutAccountKey) { StudioPayoutAccountView(onClose = { nav.closePayoutAccount() }) }
+                        }
                     }
                 }
             }
         }
+        HomeStatusBarIcons(
+            homeVisible = nav.tab == StudioTab.Home && nav.depth == 0 && !nav.showsAdd && !nav.showsPayoutAccount,
+            onViolet = nav.heroUnderStatusBar,
+        )
         if (studio.showsBrandPicker) StudioBrandPicker(onDismiss = { studio.showsBrandPicker = false })
     }
 }
@@ -304,6 +344,7 @@ fun StudioRootView(nav: StudioNav = remember { StudioNav() }) {
 @Composable
 private fun StudioTabStack(tab: StudioTab, nav: StudioNav) {
     val stack = nav.stack(tab)
+    val generation = LocalStudioStore.current.generation
     val reduce = rememberReducedMotion()
     Box(Modifier.fillMaxSize()) {
         // The root stays composed under pushed screens (scroll position, loaded data).
@@ -313,12 +354,14 @@ private fun StudioTabStack(tab: StudioTab, nav: StudioNav) {
                 layout(p.width, p.height) { if (stack.isEmpty()) p.place(0, 0) }
             },
         ) {
-            when (tab) {
-                StudioTab.Home -> StudioHomeView()
-                StudioTab.Orders -> StudioOrdersView()
-                StudioTab.Products -> StudioProductsView()
-                StudioTab.Me -> StudioMeView()
-                StudioTab.Add -> Unit
+            CompositionLocalProvider(LocalQualityPlace provides nav.place(tab, generation, depth = 0)) {
+                when (tab) {
+                    StudioTab.Home -> StudioHomeView()
+                    StudioTab.Orders -> StudioOrdersView()
+                    StudioTab.Products -> StudioProductsView()
+                    StudioTab.Me -> StudioMeView()
+                    StudioTab.Add -> Unit
+                }
             }
         }
         AnimatedContent(
@@ -337,7 +380,9 @@ private fun StudioTabStack(tab: StudioTab, nav: StudioNav) {
             label = "studio-stack-${tab.name}",
         ) { route ->
             if (route != null) {
-                Box(Modifier.fillMaxSize().background(Color.yard.bg)) { StudioRouteView(route) }
+                CompositionLocalProvider(LocalQualityPlace provides remember { nav.place(tab, generation) }) {
+                    Box(Modifier.fillMaxSize().background(Color.yard.bg)) { StudioRouteView(route) }
+                }
             }
         }
     }
@@ -356,13 +401,16 @@ private fun StudioRouteView(route: StudioRoute) {
         StudioRoute.Support -> StudioThreadView(conversationId = null)
         StudioRoute.Shipping -> StudioShippingView()
         StudioRoute.CourierPickup -> StudioCourierPickupView()
+        StudioRoute.ShopColours -> StudioShopColoursView()
+        StudioRoute.PromoCodes -> StudioPromoCodesView()
+        is StudioRoute.PromoCode -> StudioPromoCodeEditorView(route.id)
     }
 }
 
 /**
  * The Studio tab bar: the shared floating pill ([YardFloatingTabBar], the shopper app's `TabPill`
  * measurements) with Studio's tabs: Home, Orders, Products, Me. Add is not in the bar: Home's
- * "Add product" tile and the Products header (+) open Quick add (`nav.select(StudioTab.Add)`), as before.
+ * "Add product" button and the Products header (+) open Quick add (`nav.select(StudioTab.Add)`), as before.
  */
 @Composable
 private fun StudioPill(nav: StudioNav, backdrop: GlassBackdrop, modifier: Modifier = Modifier) {
@@ -416,7 +464,7 @@ fun StudioBrandPicker(onDismiss: () -> Unit) {
                             color = Color.yard.ink3,
                         )
                     }
-                    if (active) Icon(Icons.Outlined.Check, contentDescription = "Open now", tint = Color.yard.ink)
+                    if (active) Icon(YardIcons.CheckBold, contentDescription = "Open now", tint = Color.yard.ink, modifier = Modifier.size(18.dp))
                 }
             }
         }

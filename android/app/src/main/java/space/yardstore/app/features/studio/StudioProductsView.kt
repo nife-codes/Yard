@@ -28,19 +28,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.outlined.Inventory2
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -79,6 +69,7 @@ import space.yardstore.app.designsystem.Motion
 import space.yardstore.app.designsystem.Spacing
 import space.yardstore.app.designsystem.YardDisplayText
 import space.yardstore.app.designsystem.YardFonts
+import space.yardstore.app.designsystem.YardIcons
 import space.yardstore.app.designsystem.YardShapes
 import space.yardstore.app.designsystem.monospacedDigits
 import space.yardstore.app.designsystem.rememberYardHaptics
@@ -217,28 +208,9 @@ internal fun StudioProductsScreen(model: StudioProductsModel) {
             Box(
                 Modifier.size(44.dp).background(Color.yard.acid, CircleShape).pressableClick(onClickLabel = "Add a product") { haptics.click(); nav.select(StudioTab.Add) },
                 contentAlignment = Alignment.Center,
-            ) { Icon(Icons.Filled.Add, contentDescription = null, tint = Color.yard.onAcid) }
+            ) { Icon(YardIcons.PlusBold, contentDescription = null, tint = Color.yard.onAcid, modifier = Modifier.size(20.dp)) }
         }
-        // Search
-        Row(
-            Modifier.padding(horizontal = Spacing.gutter).fillMaxWidth().height(46.dp).background(Color.yard.surface2, YardShapes.pill).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Spacing.s),
-        ) {
-            Icon(Icons.Outlined.Search, contentDescription = null, tint = Color.yard.ink3, modifier = Modifier.size(20.dp))
-            Box(Modifier.weight(1f)) {
-                if (model.query.isEmpty()) Text("Search your products", style = YardFonts.callout, color = Color.yard.ink3)
-                BasicTextField(
-                    model.query,
-                    { model.query = it.take(100) },
-                    singleLine = true,
-                    textStyle = YardFonts.callout.copy(color = Color.yard.ink),
-                    cursorBrush = SolidColor(Color.yard.ink),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Search your products" },
-                )
-            }
-        }
+        StudioSearchField(model.query, { model.query = it }, Modifier.padding(horizontal = Spacing.gutter))
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Spacing.gutter, vertical = Spacing.m), horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
             StudioProductFilter.entries.forEach { f ->
                 val on = model.filter == f
@@ -282,7 +254,7 @@ internal fun StudioProductsScreen(model: StudioProductsModel) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(Spacing.m),
                         ) {
-                            Icon(Icons.Outlined.Language, contentDescription = null, tint = Color.yard.onVioletFill)
+                            Icon(YardIcons.GlobeSimple, contentDescription = null, tint = Color.yard.onVioletFill, modifier = Modifier.size(22.dp))
                             Text("New from your website (${model.websitePieces})", style = YardFonts.headline, color = Color.yard.onVioletFill, modifier = Modifier.weight(1f))
                             Text("Add all", style = YardFonts.captionEmphasis, color = Color.yard.onAcid, modifier = Modifier.background(Color.yard.acid, YardShapes.pill).padding(horizontal = 12.dp, vertical = 6.dp))
                         }
@@ -295,7 +267,7 @@ internal fun StudioProductsScreen(model: StudioProductsModel) {
                         EmptyState(
                             title = if (model.query.isNotBlank()) "Nothing matches" else "No products yet",
                             message = if (model.query.isNotBlank()) "Try another word." else "Add your first product. It takes under a minute.",
-                            icon = Icons.Outlined.Inventory2,
+                            icon = YardIcons.Package,
                             actionTitle = if (model.query.isBlank()) "Add a product" else null,
                             action = if (model.query.isBlank()) ({ nav.select(StudioTab.Add) }) else null,
                         )
@@ -306,6 +278,30 @@ internal fun StudioProductsScreen(model: StudioProductsModel) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** "Search your products", in Products and wherever products are chosen. */
+@Composable
+internal fun StudioSearchField(query: String, onChange: (String) -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier.fillMaxWidth().height(46.dp).background(Color.yard.surface2, YardShapes.pill).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.s),
+    ) {
+        Icon(YardIcons.MagnifyingGlass, contentDescription = null, tint = Color.yard.ink3, modifier = Modifier.size(20.dp))
+        Box(Modifier.weight(1f)) {
+            if (query.isEmpty()) Text("Search your products", style = YardFonts.callout, color = Color.yard.ink3)
+            BasicTextField(
+                query,
+                { onChange(it.take(100)) },
+                singleLine = true,
+                textStyle = YardFonts.callout.copy(color = Color.yard.ink),
+                cursorBrush = SolidColor(Color.yard.ink),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Search your products" },
+            )
         }
     }
 }
@@ -503,7 +499,7 @@ internal fun StockRow(label: String, available: Int, held: Int, enabled: Boolean
                 color = if (available <= 0) Color.yard.danger else Color.yard.ink3,
             )
         }
-        StepButton(Icons.Filled.Remove, "Remove one from $label", enabled && available > 0) { onStep(-1) }
+        StepButton(YardIcons.MinusBold, "Remove one from $label", enabled && available > 0) { onStep(-1) }
         Text(
             "$available",
             style = YardFonts.number(18.sp),
@@ -511,7 +507,7 @@ internal fun StockRow(label: String, available: Int, held: Int, enabled: Boolean
             modifier = Modifier.width(44.dp).semantics { stateDescription = "$available in stock" },
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
-        StepButton(Icons.Filled.Add, "Add one to $label", enabled) { onStep(1) }
+        StepButton(YardIcons.PlusBold, "Add one to $label", enabled) { onStep(1) }
     }
 }
 
@@ -547,7 +543,7 @@ internal fun StudioSuggestionsCard(waiting: List<StudioProposal>, onOpen: () -> 
         horizontalArrangement = Arrangement.spacedBy(Spacing.m),
     ) {
         Box(Modifier.size(40.dp).background(Color.yard.violetFill, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Color.yard.onVioletFill, modifier = Modifier.size(20.dp))
+            Icon(YardIcons.Sparkle, contentDescription = null, tint = Color.yard.onVioletFill, modifier = Modifier.size(20.dp))
         }
         Column(Modifier.weight(1f)) {
             Text(title, style = YardFonts.headline, color = Color.yard.ink)
@@ -690,7 +686,7 @@ internal fun StudioWebsitePiecesScreen(model: StudioWebsitePiecesModel) {
         when {
             data == null && model.error != null -> EmptyState.Error(model.error.orEmpty(), Modifier.weight(1f)) { model.load() }
             data == null -> Column(Modifier.padding(Spacing.gutter)) { Skeleton(Modifier.fillMaxWidth().height(120.dp)) }
-            data.items.isEmpty() -> EmptyState("All caught up", Modifier.weight(1f), message = "New products found on ${data.site ?: "your website"} show here.", icon = Icons.Outlined.Language)
+            data.items.isEmpty() -> EmptyState("All caught up", Modifier.weight(1f), message = "New products found on ${data.site ?: "your website"} show here.", icon = YardIcons.GlobeSimple)
             else -> LazyColumn(
                 Modifier.weight(1f),
                 contentPadding = PaddingValues(Spacing.gutter),
@@ -705,14 +701,14 @@ internal fun StudioWebsitePiecesScreen(model: StudioWebsitePiecesModel) {
                         ) {
                             YardButton(
                                 "Add all (${waiting.size})",
-                                icon = Icons.Filled.DoneAll,
+                                icon = YardIcons.ChecksBold,
                                 isLoading = model.busy == StudioWebsitePiecesModel.BATCH_ALL,
                                 enabled = model.busy == null,
                             ) { addMany(all = true) }
                             if (model.chosen.isNotEmpty() && !model.allChosen) {
                                 YardButton(
                                     "Add selected (${model.chosen.size})",
-                                    icon = Icons.Filled.Check,
+                                    icon = YardIcons.CheckBold,
                                     style = YardButtonStyle.Secondary,
                                     isLoading = model.busy == StudioWebsitePiecesModel.BATCH_SELECTED,
                                     enabled = model.busy == null,
@@ -767,7 +763,7 @@ internal fun StudioWebsitePiecesScreen(model: StudioWebsitePiecesModel) {
                         piece.warnings.firstOrNull()?.let { Text(it, style = YardFonts.caption, color = Color.yard.ink3) }
                         model.reason(piece)?.let { why ->
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = Color.yard.danger, modifier = Modifier.size(14.dp).padding(top = 1.dp))
+                                Icon(YardIcons.Warning, contentDescription = null, tint = Color.yard.danger, modifier = Modifier.size(14.dp).padding(top = 1.dp))
                                 Text(why, style = YardFonts.caption, color = Color.yard.danger)
                             }
                         }

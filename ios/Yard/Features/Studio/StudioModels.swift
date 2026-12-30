@@ -339,7 +339,11 @@ struct StudioOrderSummary: Decodable, Hashable, Sendable, Identifiable {
     let shipCountry: String
     let placedAt: String
     let currency: String
+    /// The pieces after any promo code (what was paid for them).
     let subtotalMinor: Int
+    /// What the shop's promo code took off (0 without one, or from an older server), and the code.
+    let discountMinor: Int
+    let promoCode: String?
     let shippingMinor: Int
     let totalMinor: Int
     let refundedMinor: Int
@@ -353,6 +357,8 @@ struct StudioOrderSummary: Decodable, Hashable, Sendable, Identifiable {
 
     var placedDate: Date? { YardDate.parse(placedAt) }
     var total: String { Formatters.price(minor: totalMinor, currency: currency) }
+    /// The pieces at their full price: the "Items" row, with the promo code's row under it.
+    var itemsBeforeDiscountMinor: Int { subtotalMinor + discountMinor }
 
     private struct ShipToPreview: Decodable { let city: String?; let country: String? }
     private struct States: Decodable {
@@ -367,7 +373,7 @@ struct StudioOrderSummary: Decodable, Hashable, Sendable, Identifiable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case id, reference, customerName, shipToPreview, placedAt, currency, subtotalMinor, shippingMinor, totalMinor, refundedMinor, itemCount, previewItems, states }
+    enum CodingKeys: String, CodingKey { case id, reference, customerName, shipToPreview, placedAt, currency, subtotalMinor, discountMinor, promoCode, shippingMinor, totalMinor, refundedMinor, itemCount, previewItems, states }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -379,6 +385,8 @@ struct StudioOrderSummary: Decodable, Hashable, Sendable, Identifiable {
         placedAt = c.lenient(.placedAt, "")
         currency = c.lenient(.currency, "")
         subtotalMinor = c.lenient(.subtotalMinor, 0)
+        discountMinor = max(0, c.lenient(.discountMinor, 0))
+        promoCode = c.lenientOptional(.promoCode, as: String.self)
         shippingMinor = c.lenient(.shippingMinor, 0)
         totalMinor = c.lenient(.totalMinor, 0)
         refundedMinor = c.lenient(.refundedMinor, 0)
@@ -1114,28 +1122,68 @@ struct StudioPushPrefs: Codable, Equatable, Sendable {
     var messages: Bool
     var lowStock: Bool
     var payouts: Bool
+    /// "New orders by email". Nil from a server that doesn't send it: no switch, and nothing sent back.
+    var ordersEmail: Bool? = nil
 
     static let allOn = StudioPushPrefs(orders: true, messages: true, lowStock: true, payouts: true)
 
-    init(orders: Bool, messages: Bool, lowStock: Bool, payouts: Bool) {
+    init(orders: Bool, messages: Bool, lowStock: Bool, payouts: Bool, ordersEmail: Bool? = nil) {
         self.orders = orders
         self.messages = messages
         self.lowStock = lowStock
         self.payouts = payouts
+        self.ordersEmail = ordersEmail
     }
 
-    enum CodingKeys: String, CodingKey { case orders, messages, lowStock, payouts }
+    /// The email switch's value, for its toggle.
+    var emailsOrders: Bool {
+        get { ordersEmail ?? true }
+        set { ordersEmail = newValue }
+    }
+
+    // The email switch is left out when there is none (a nil optional encodes as no key).
+    enum CodingKeys: String, CodingKey { case orders, messages, lowStock, payouts, ordersEmail }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         orders = c.lenient(.orders, true)
         messages = c.lenient(.messages, true)
         lowStock = c.lenient(.lowStock, true)
         payouts = c.lenient(.payouts, true)
+        ordersEmail = c.lenientOptional(.ordersEmail)
     }
 }
 
-struct StudioPushPrefsEnvelope: Codable, Sendable {
-    let push: StudioPushPrefs
+/// GET / PUT /api/studio/settings/notifications: `{ push: { … } }`, both ways. The email switch is
+/// read inside `push` or next to it, and goes back to where it came from (the server's body is strict).
+struct StudioPushPrefsEnvelope: Codable, Equatable, Sendable {
+    var push: StudioPushPrefs
+    /// `ordersEmail` sits next to `push`, not inside it.
+    var emailIsBesidePush: Bool = false
+
+    init(push: StudioPushPrefs, emailIsBesidePush: Bool = false) {
+        self.push = push
+        self.emailIsBesidePush = emailIsBesidePush
+    }
+
+    enum CodingKeys: String, CodingKey { case push, ordersEmail }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        push = try c.decode(StudioPushPrefs.self, forKey: .push)
+        if push.ordersEmail == nil, let beside = c.lenientOptional(.ordersEmail, as: Bool.self) {
+            push.ordersEmail = beside
+            emailIsBesidePush = true
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        var inside = push
+        if emailIsBesidePush {
+            inside.ordersEmail = nil
+            try c.encodeIfPresent(push.ordersEmail, forKey: .ordersEmail)
+        }
+        try c.encode(inside, forKey: .push)
+    }
 }
 
 struct StudioPushTestResult: Decodable, Sendable {

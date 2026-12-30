@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
+import space.yardstore.app.core.activity.LocalActivityCenter
 import space.yardstore.app.core.stores.LocalSessionStore
 import space.yardstore.app.designsystem.Motion
 import space.yardstore.app.designsystem.Spacing
@@ -101,8 +102,10 @@ fun SellApplicationView() {
     val studio = LocalStudioStore.current
     val session = LocalSessionStore.current
     val scope = rememberCoroutineScope()
-    val model: SellApplicationModel = viewModel(key = "sell-${studio.applicationKey}") { SellApplicationModel(studio) }
+    val funnel = LocalActivityCenter.current?.funnel
+    val model: SellApplicationModel = viewModel(key = "sell-${studio.applicationKey}") { SellApplicationModel(studio, funnel = funnel) }
     LaunchedEffect(Unit) { model.load() }
+    LaunchedEffect(model.funnelStep) { model.funnelStep?.let { funnel?.step(it) } }
     SellApplicationScreen(
         model,
         onClose = { studio.showsApplication = false },
@@ -244,22 +247,23 @@ internal fun SellApplicationScreen(model: SellApplicationModel, onClose: () -> U
                         .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            // Skipped or wrong answers lock the slider (its disabled look) until they're added.
-            if (!model.isComplete) {
-                Text(
-                    "Add the missing details to apply.",
-                    style = YardFonts.caption,
-                    color = fg.copy(alpha = 0.7f),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            // Dark track, light shimmering label, acid knob and fill: reads on the black last screen in both themes.
+            // Like checkout's "Slide to pay": locked with what's missing until every answer is in
+            // (a tap jumps to the first one); no success before the server's answer.
             SlideToComplete(
-                "Slide to apply",
+                if (model.isComplete) "Slide to apply" else "Add the missing details to apply",
                 enabled = model.isComplete,
                 isLoading = model.isSubmitting,
                 style = SlideToCompleteStyle.Dark,
+                celebrate = false,
+                idleHint = true,
+                accessibilityLabel = if (model.isComplete) "Apply to sell on Yard" else null,
+                longPressCompletes = false,
+                locksWhenDisabled = true,
+                onLockedClick = {
+                    haptics.reject()
+                    // Nothing is sent while answers are missing: submit() opens the first one.
+                    scope.launch { model.submit() }
+                },
                 modifier = Modifier.padding(top = Spacing.s, bottom = Spacing.l),
             ) {
                 scope.launch {

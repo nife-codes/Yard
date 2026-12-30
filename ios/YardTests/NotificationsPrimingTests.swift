@@ -37,6 +37,11 @@ final class NotificationsPrimingTests: XCTestCase {
         XCTAssertEqual(YardPushCenter.notNowCooldown, 7 * day)
     }
 
+    /// A seller gets the system popup by itself (StudioNotificationsTests), never this sheet.
+    func testSellersAreNotOfferedTheSheet() {
+        XCTAssertFalse(YardPushCenter.shouldOffer(status: .notDetermined, declinedAt: 0, now: now, studioAsks: true))
+    }
+
     // MARK: Copy
 
     func testOrderCopy() {
@@ -64,6 +69,48 @@ final class NotificationsPrimingTests: XCTestCase {
         let order: YardPushCenter.PrimingReason = .order
         XCTAssertNotEqual(order, .follow)
         XCTAssertNotEqual(order, .dropReminder(nil))
+    }
+}
+
+// Which phone the server knows for whom (`PushRegistration`): told once, and again after a change.
+final class PushRegistrationTests: XCTestCase {
+    func testNothingIsSentWhileSignedOut() {
+        var registration = PushRegistration()
+        XCTAssertNil(registration.next(token: "aa", studio: false))
+        registration.account("shp_1")
+        XCTAssertEqual(registration.next(token: "aa", studio: false), PushRegistration.Entry(token: "aa", studio: false, accountId: "shp_1"))
+        registration.account(nil)
+        XCTAssertNil(registration.next(token: "aa", studio: false))
+    }
+
+    func testSentOncePerTokenAndStudioAccess() throws {
+        var registration = PushRegistration()
+        registration.account("shp_1")
+        let first = try XCTUnwrap(registration.next(token: "aa", studio: false))
+        XCTAssertNotNil(registration.next(token: "aa", studio: false), "not taken yet: tried again")
+        registration.sent(first)
+        XCTAssertNil(registration.next(token: "aa", studio: false), "a foreground sends nothing")
+        registration.account("shp_1")
+        XCTAssertNil(registration.next(token: "aa", studio: false), "the same person")
+        XCTAssertNotNil(registration.next(token: "bb", studio: false), "a new token")
+        XCTAssertNotNil(registration.next(token: "aa", studio: true), "Studio opened")
+        registration.account(nil)
+        registration.account("shp_1")
+        XCTAssertNotNil(registration.next(token: "aa", studio: false), "taken off the server at sign-out, then back in")
+    }
+
+    func testAnotherAccountOnTheSamePhone() throws {
+        var registration = PushRegistration()
+        registration.account("shp_1")
+        let first = try XCTUnwrap(registration.next(token: "aa", studio: false))
+        registration.sent(first)
+        // The session ran out (no sign-out), then someone else signs in.
+        registration.account(nil)
+        registration.account("shp_2")
+        XCTAssertEqual(registration.next(token: "aa", studio: false)?.accountId, "shp_2")
+        // An answer for the first person that comes late doesn't count for the second.
+        registration.sent(first)
+        XCTAssertNotNil(registration.next(token: "aa", studio: false))
     }
 }
 

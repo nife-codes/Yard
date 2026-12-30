@@ -275,15 +275,14 @@ class StudioDashboardParsingTest {
         assertEquals("NGN", d.brand.currency)
         assertEquals(7, d.series.points.size)
         assertEquals("2026-11-21", d.series.points.last().date)
-        assertEquals(1_100_000L, d.window(StudioRange.Week).netMinor)
-        assertEquals(300_000L, d.window(StudioRange.Today).grossMinor)
-        assertEquals(9, d.window(StudioRange.Month).orders)
+        assertEquals(1_100_000L, d.sales.week.netMinor)
+        assertEquals(300_000L, d.sales.today.grossMinor)
+        assertEquals(9, d.sales.month.orders)
         assertEquals(3, d.toShip.total)
         assertNull(d.unreadMessages)
         assertEquals(5, d.websitePieces)
         assertNull(d.topProducts[1].image)
-        assertEquals(310, d.views(StudioRange.Month))
-        assertEquals(30, StudioRange.Month.days)
+        assertEquals(310, d.storeViews.month)
     }
 
     @Test fun decodesOrderDetailWithFreeFormAddress() {
@@ -300,6 +299,30 @@ class StudioDashboardParsingTest {
         assertTrue(o.actions.canCancel)
         assertEquals(-1, StudioOrderStage.reached("cancelled"))
         assertEquals(3, StudioOrderStage.reached("delivered"))
+    }
+
+    @Test fun anOlderServerHasNoEmailSwitchAndNeverGetsOne() {
+        val s = YardJson.decodeFromString(StudioNotificationSettings.serializer(), """{"push":{"orders":true,"messages":false,"lowStock":true,"payouts":true}}""")
+        assertNull(s.newOrderEmails)
+        assertFalse(s.push.messages)
+        // Its body is strict: only what it knows goes back.
+        val sent = YardJson.encodeToString(StudioNotificationSettings.serializer(), s.copy(push = s.push.copy(orders = false)))
+        assertEquals("""{"push":{"orders":false,"messages":false,"lowStock":true,"payouts":true}}""", sent)
+    }
+
+    @Test fun theEmailSwitchGoesBackWhereItCameFrom() {
+        val inside = YardJson.decodeFromString(StudioNotificationSettings.serializer(), """{"push":{"orders":true,"messages":true,"lowStock":true,"payouts":true,"ordersEmail":false}}""")
+        assertEquals(false, inside.newOrderEmails)
+        assertEquals(
+            """{"push":{"orders":true,"messages":true,"lowStock":true,"payouts":true,"ordersEmail":true}}""",
+            YardJson.encodeToString(StudioNotificationSettings.serializer(), inside.withNewOrderEmails(true)),
+        )
+        val beside = YardJson.decodeFromString(StudioNotificationSettings.serializer(), """{"push":{"orders":true,"messages":true,"lowStock":true,"payouts":true},"ordersEmail":true}""")
+        assertEquals(true, beside.newOrderEmails)
+        assertEquals(
+            """{"push":{"orders":true,"messages":true,"lowStock":true,"payouts":true},"ordersEmail":false}""",
+            YardJson.encodeToString(StudioNotificationSettings.serializer(), beside.withNewOrderEmails(false)),
+        )
     }
 
     @Test fun ordersPagesMergeNewestFirst() {
@@ -541,6 +564,42 @@ class StudioSlideAndQuickAddTest {
         assertEquals(1, SlideToCompleteMath.ticksCrossed(0.1f, 0.13f))
         assertEquals(8, SlideToCompleteMath.ticksCrossed(0f, 1f))
         assertEquals(0, SlideToCompleteMath.ticksCrossed(0.8f, 0.2f))
+    }
+
+    // Opt-in options (checkout's "Slide to pay"): the idle hint, and completing without celebrating.
+    @Test fun slideIdleHintNudgesAndLightsTheChevronsInTurn() {
+        assertEquals(2_700, SlideToCompleteMath.HINT_CYCLE_MS)
+        assertEquals("the checkout label shrinks like iOS's minimumScaleFactor(0.8)", 0.8f, SlideToCompleteMath.HINT_LABEL_MIN_SCALE)
+        // The nudge: still outside 300-1100 ms, out and back inside, at most 4 dp.
+        assertEquals(0f, SlideToCompleteMath.hintNudge(0f))
+        assertEquals(0f, SlideToCompleteMath.hintNudge(300f))
+        assertEquals(0f, SlideToCompleteMath.hintNudge(1_100f))
+        assertEquals(0f, SlideToCompleteMath.hintNudge(2_000f))
+        assertEquals(4f, SlideToCompleteMath.hintNudge(700f), 0.001f)
+        assertTrue(SlideToCompleteMath.hintNudge(500f) in 0.1f..3.99f)
+        for (t in 0..2_700 step 25) assertTrue(SlideToCompleteMath.hintNudge(t.toFloat()) in 0f..SlideToCompleteMath.HINT_NUDGE_DP)
+        // The chevrons: the left one peaks first, the right one 200 ms later; both rest between glows.
+        val rest = SlideToCompleteMath.HINT_CHEVRON_REST
+        assertEquals(1f, SlideToCompleteMath.hintChevron(0, 350f), 0.001f)
+        assertEquals(1f, SlideToCompleteMath.hintChevron(1, 550f), 0.001f)
+        assertTrue(SlideToCompleteMath.hintChevron(0, 350f) > SlideToCompleteMath.hintChevron(1, 350f))
+        assertTrue(SlideToCompleteMath.hintChevron(1, 550f) > SlideToCompleteMath.hintChevron(0, 550f))
+        assertEquals(rest, SlideToCompleteMath.hintChevron(0, 2_000f), 0.001f)
+        assertEquals(rest, SlideToCompleteMath.hintChevron(1, 0f), 0.001f)
+        for (t in 0..2_700 step 25) {
+            for (i in 0..1) assertTrue(SlideToCompleteMath.hintChevron(i, t.toFloat()) in rest..1f)
+        }
+    }
+
+    @Test fun slideWithoutCelebratingWaitsForTheResult() {
+        // Default: the confirm haptic at the end (unchanged for Studio and the seller application).
+        assertEquals(space.yardstore.app.designsystem.YardHaptic.Confirm, SlideToCompleteMath.completionHaptic(celebrate = true))
+        // Pay: one firm tap, no "done" before the payment's answer.
+        assertEquals(space.yardstore.app.designsystem.YardHaptic.Impact, SlideToCompleteMath.completionHaptic(celebrate = false))
+        assertTrue("Pay refused (a form error): the knob springs back", SlideToCompleteMath.springsBackUnstarted(celebrate = false, loadingStarted = false))
+        assertFalse("the payment started: the knob holds at the end", SlideToCompleteMath.springsBackUnstarted(celebrate = false, loadingStarted = true))
+        assertFalse("default sliders keep their old behaviour", SlideToCompleteMath.springsBackUnstarted(celebrate = true, loadingStarted = false))
+        assertEquals(400L, SlideToCompleteMath.START_GRACE_MS)
     }
 
     @Test fun variantsAndSkus() {

@@ -59,7 +59,9 @@ Code: `features/notifications/NotificationsRemotePush.kt` (+ `YardPushCenter` in
   ```
   `studio: true` is sent while the account is a brand member (`shopper.brands` non-empty), so the
   device also gets Studio pushes; the app re-registers when that changes. Omitted otherwise (the
-  server keeps the stored value).
+  server keeps the stored value; a new token without it is a shopper's). The answer is kept across starts.
+  A seller's phone registers again when notifications are turned on, and when it comes back to the
+  front after a registration that failed.
   `YardMessagingService.onNewToken` stores the token and posts it too (a 401 while signed out is ignored).
 - **Unregister**, before sign-out, while the session still works (`SessionStore.addBeforeSignOutListener`,
   max 3 s, failures ignored, never blocks sign-out):
@@ -82,8 +84,9 @@ Code: `features/notifications/NotificationsRemotePush.kt` (+ `YardPushCenter` in
   carries FCM's `scope`/`link`/`brandId`. `MainActivity` hands either to `StudioStore.openLink`,
   which switches the brand session when the push names another brand, enters Studio and opens the
   screen (Docs/studio.md › Push and deep links). Only `yard://studio…` links are kept from the payload.
-- Permission (Android 13+): the soft prompt after the first follow, a drop reminder or a successful
-  order (the order confirmation's "Get delivery updates?"), and You › Notifications (Docs/notifications.md).
+- Permission (Android 13+): shoppers get the soft prompt after the first follow, a drop reminder or a
+  successful order (the order confirmation's "Get delivery updates?"), and You › Notifications; sellers
+  get the system popup by itself soon after the app opens (Docs/notifications.md › Sellers).
 
 Payload the website sends (FCM HTTP v1):
 ```json
@@ -102,8 +105,8 @@ fingerprint, links open in the browser; `yard://` links always work.
 **Admin sign-in callback** (docs/APP.md "Admin sign-in"). The admin sign-in comes back on the
 verified App Link `https://yardstore.space/app/admin/complete` (its own `autoVerify` filter on
 `MainActivity`), never on `yard://` (any app can claim a scheme). `AppLinkRouting.classify` sends it
-to `AdminStore.completeWebSignIn`; the retired `yard://admin/complete` is ignored; `yard://admin` still
-opens Admin's neutral sign-in sheet.
+to `AdminStore.completeWebSignIn`; the retired `yard://admin/complete` is ignored; `yard://admin` opens
+Admin, or the website's sign-in page when the person isn't signed in (Docs/studio.md › Admin sign-in).
 
 - In the Custom Tab, "Open the Yard app" goes to `/api/auth/admin/app-complete`, whose 302 to the
   callback Chrome hands to the app: the tap is a user gesture, an ephemeral tab is not Incognito, and
@@ -116,7 +119,8 @@ opens Admin's neutral sign-in sheet.
   `adb shell pm verify-app-links --re-verify space.yardstore.app` re-checks.
 - Android 12+: a non-verified https filter (another app's, or this one's when verification failed)
   doesn't open by default; the link stays in the browser, which shows "Open this on the phone where
-  the Yard app is installed." Android 11 and below may show a chooser for unverified filters.
+  the Yard app is installed." The app checks this first (`AppLinkStatus`): it doesn't open
+  the page and says so in a toast. Android 11 and below may show a chooser for unverified filters.
 - A debug build with a base-URL override still gets the callback only for `yardstore.space` (the
   manifest host); another host's callback stays in the browser.
 

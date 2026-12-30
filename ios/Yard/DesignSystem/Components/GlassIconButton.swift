@@ -6,15 +6,24 @@ import SwiftUI
 ///   GlassIconButton(systemImage: saved ? "heart.fill" : "heart", accessibilityLabel: "Save",
 ///                   tint: saved ? Color.yard.danger : nil) { … }
 struct GlassIconButton: View {
-    let systemImage: String
+    let glyph: YardGlyph
     let accessibilityLabel: String
     var size: CGFloat = 40
     /// Icon colour; defaults to `ink` (readable on the material in both modes).
     var tint: Color? = nil
     let action: () -> Void
+    @Environment(\.yard) private var yard
 
     init(systemImage: String, accessibilityLabel: String, size: CGFloat = 40, tint: Color? = nil, action: @escaping () -> Void) {
-        self.systemImage = systemImage
+        self.init(glyph: .symbol(systemImage), accessibilityLabel: accessibilityLabel, size: size, tint: tint, action: action)
+    }
+
+    init(icon: YardIcon, accessibilityLabel: String, size: CGFloat = 40, tint: Color? = nil, action: @escaping () -> Void) {
+        self.init(glyph: .icon(icon), accessibilityLabel: accessibilityLabel, size: size, tint: tint, action: action)
+    }
+
+    private init(glyph: YardGlyph, accessibilityLabel: String, size: CGFloat, tint: Color?, action: @escaping () -> Void) {
+        self.glyph = glyph
         self.accessibilityLabel = accessibilityLabel
         self.size = size
         self.tint = tint
@@ -23,9 +32,9 @@ struct GlassIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
+            YardGlyphView(glyph: glyph, size: size * 0.45)
                 .font(.system(size: size * 0.4, weight: .semibold))
-                .foregroundStyle(tint ?? Color.yard.ink)
+                .foregroundStyle(tint ?? yard.ink)
                 .frame(width: size, height: size)
                 .yardGlass(Circle())
                 // A 44pt touch target even for the 34pt sheet close button, without changing

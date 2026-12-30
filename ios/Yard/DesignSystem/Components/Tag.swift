@@ -19,40 +19,47 @@ struct Tag: View {
 
     let text: String
     var style: Style = .neutral
-    var systemImage: String? = nil
+    var glyph: YardGlyph? = nil
+    @Environment(\.yard) private var yard
 
     init(_ text: String, style: Style = .neutral, systemImage: String? = nil) {
         self.text = text
         self.style = style
-        self.systemImage = systemImage
+        self.glyph = YardGlyph(systemImage: systemImage)
+    }
+
+    init(_ text: String, style: Style = .neutral, icon: YardIcon) {
+        self.text = text
+        self.style = style
+        self.glyph = .icon(icon)
     }
 
     private var foreground: Color {
         switch style {
-        case .neutral: return Color.yard.ink
-        case .acid: return Color.yard.onAcid
-        case .violet: return Color.yard.violet
-        case .danger: return Color.yard.danger
-        case .success: return Color.yard.success
-        case .onPhoto: return Color.yard.onPhotoInk
+        case .neutral: return yard.ink
+        case .acid: return yard.onAcid
+        case .violet: return yard.violet
+        case .danger: return yard.danger
+        case .success: return yard.success
+        case .onPhoto: return yard.onPhotoInk
         }
     }
 
     private var background: Color {
         switch style {
-        case .neutral: return Color.yard.surface2
-        case .acid: return Color.yard.acid
-        case .violet: return Color.yard.violet.opacity(0.14)
-        case .danger: return Color.yard.danger.opacity(0.14)
-        case .success: return Color.yard.success.opacity(0.14)
-        case .onPhoto: return Color.yard.onPhoto.opacity(0.92)
+        case .neutral: return yard.surface2
+        case .acid: return yard.acid
+        case .violet: return yard.violet.opacity(0.14)
+        case .danger: return yard.danger.opacity(0.14)
+        case .success: return yard.success.opacity(0.14)
+        case .onPhoto: return yard.onPhoto.opacity(0.92)
         }
     }
 
     var body: some View {
         HStack(spacing: 3) {
-            if let systemImage {
-                Image(systemName: systemImage)
+            if let glyph {
+                YardGlyphView(glyph: glyph, size: 13)
             }
             Text(text)
                 .lineLimit(1)
@@ -62,6 +69,7 @@ struct Tag: View {
         .padding(.horizontal, Spacing.s)
         .padding(.vertical, 4)
         .background(background, in: Capsule())
+        .shopButtonEdge(Capsule(), when: style == .acid)
     }
 }
 

@@ -75,6 +75,7 @@ struct SignInView: View {
         }
         .navigationDestination(isPresented: $showWelcome) {
             WelcomeView()
+                .watchedScreen(QualityPath.welcome)
         }
         .onChange(of: showWelcome) { _, isShowing in
             // Welcome closed itself (pushed case): leave sign-in too.
@@ -317,10 +318,9 @@ struct SignInView: View {
         let wasSheet = router.sheet != nil
         close()
         Task { @MainActor in
-            // Admin is a full-screen cover on the root: let the sign-in sheet finish closing first.
+            // The sign-in page (or Admin) opens over the root: let the sign-in sheet finish closing first.
             if wasSheet { try? await Task.sleep(nanoseconds: 450_000_000) }
-            // The person tapped "Sign in to Yard Admin": open the website sign-in straight away.
-            AdminStore.shared.present(startSignIn: true)
+            AdminStore.shared.present()
         }
     }
 

@@ -85,6 +85,8 @@ import space.yardstore.app.app.LocalTabPillClearance
 import space.yardstore.app.app.Route
 import space.yardstore.app.app.tabPillScrollSensor
 import space.yardstore.app.core.Formatters
+import space.yardstore.app.core.activity.FunnelStep
+import space.yardstore.app.core.activity.LocalActivityCenter
 import space.yardstore.app.core.models.Cart
 import space.yardstore.app.core.models.ChargeBreakdown
 import space.yardstore.app.core.models.Charges
@@ -155,7 +157,7 @@ fun BagView(quotes: BagQuoteLoader) {
     val scope = rememberCoroutineScope()
 
     var shipTo by rememberSaveable { mutableStateOf(BagMarkets.shipTo) }
-    // VAT and the buyer service fee the server charges (GET /api/checkout/options `charges`).
+    // The buyer service fee (and any VAT) the server charges (GET /api/checkout/options `charges`).
     var charges by remember { mutableStateOf(ChargesConfig.DEFAULTS) }
     // Where Yard delivers (GET /api/checkout/options `deliveryCountries`; Nigeria until it loads).
     var deliveryCountries by remember { mutableStateOf(DeliveryArea.DEFAULT) }
@@ -174,6 +176,11 @@ fun BagView(quotes: BagQuoteLoader) {
             cart.load()
         }
     }
+
+    // The first step of a checkout: the bag on screen, with something in it.
+    val funnel = LocalActivityCenter.current?.funnel
+    val hasPieces = !cart.cart?.lines.isNullOrEmpty()
+    LaunchedEffect(funnel, onScreen, hasPieces) { if (onScreen && hasPieces) funnel?.step(FunnelStep.Bag) }
 
     suspend fun loadQuotes() {
         val c = cart.cart ?: return
@@ -196,6 +203,7 @@ fun BagView(quotes: BagQuoteLoader) {
     fun goToCheckout() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         if (!session.isSignedIn) {
+            if (session.isConfirmedSignedOut) funnel?.step(FunnelStep.SignIn)
             router.present(Route.SignIn)
             return
         }
@@ -570,8 +578,8 @@ internal data class BagSummary(val shippingMinor: Int?, val breakdown: ChargeBre
 
 /**
  * The bag's charges for the delivery country it prices for (the website's priceCart): the service
- * fee on the items, VAT on items + fee for delivery in Nigeria in NGN. Delivery is pass-through,
- * so these are known before shipping is.
+ * fee on the items, and VAT only when the server has a rate. Delivery is pass-through, so these are
+ * known before shipping is.
  */
 internal fun bagCharges(c: Cart, shipTo: String, shippingMinor: Int?, config: ChargesConfig): ChargeBreakdown =
     Charges.compute(c.subtotalMinor.toLong(), (shippingMinor ?: 0).toLong(), c.currency, shipTo, config)
@@ -580,7 +588,7 @@ internal fun bagCharges(c: Cart, shipTo: String, shippingMinor: Int?, config: Ch
 internal fun bagShippingAtCheckout(c: Cart, quote: (String) -> BagGroupQuote?): Boolean =
     c.groups.any { quote(it.brandId)?.isPricedAtCheckout == true }
 
-/** "Total" once every brand is priced; until then "Before delivery" (items + fee + VAT), or "Subtotal" with no charges. */
+/** "Total" once every brand is priced; until then "Before delivery" (items + fee + any VAT), or "Subtotal" with no charges. */
 internal fun bagTotalLabel(shippingMinor: Int?, b: ChargeBreakdown): String = when {
     shippingMinor != null -> "Total"
     b.serviceFeeMinor + b.vatMinor > 0 -> "Before delivery"
@@ -602,7 +610,7 @@ internal fun bagFootnote(b: ChargeBreakdown, config: ChargesConfig, shipTo: Stri
     return "$vat$where Import duties, if any, are collected by the courier on delivery. Delivery dates are estimates, not guarantees."
 }
 
-/** Subtotal, Shipping, Service fee and VAT rows (the phone's Summary card and the tablet panel). */
+/** Subtotal, Shipping, Service fee (and any VAT) rows (the phone's Summary card and the tablet panel). */
 @Composable
 private fun BagSummaryRows(c: Cart, s: BagSummary) {
     CheckoutSummaryRow("Subtotal") {
@@ -753,7 +761,7 @@ private fun BagBottomBar(c: Cart, shippingMinor: Int?, breakdown: ChargeBreakdow
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.m)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                // Until every brand's delivery is priced: the items plus the fee and VAT (known
+                // Until every brand's delivery is priced: the items plus the fee and any VAT (known
                 // already), "before delivery"; then the total checkout charges.
                 Text(
                     "${bagTotalLabel(shippingMinor, breakdown)}, ${bagPlural(c.itemCount, "item")}",

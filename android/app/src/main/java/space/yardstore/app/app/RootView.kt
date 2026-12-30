@@ -8,6 +8,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.snap
 import space.yardstore.app.designsystem.GlassBackdrop
+import space.yardstore.app.designsystem.LocalYardGlyphs
+import space.yardstore.app.designsystem.YardGlyphs
 import space.yardstore.app.designsystem.glassBackdropSource
 import space.yardstore.app.designsystem.rememberGlassBackdrop
 import space.yardstore.app.designsystem.rememberReducedMotion
@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalLayoutDirection
+import space.yardstore.app.designsystem.LocalScreenShown
 import space.yardstore.app.designsystem.LocalYardWindow
 import space.yardstore.app.designsystem.ProvideYardWindow
 import androidx.compose.foundation.BorderStroke
@@ -88,6 +91,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -101,6 +105,20 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import kotlinx.coroutines.launch
+import space.yardstore.app.core.activity.ActivityPlaceHost
+import space.yardstore.app.core.activity.ActivitySource
+import space.yardstore.app.core.activity.LocalActivityCenter
+import space.yardstore.app.core.activity.activitySource
+import space.yardstore.app.core.quality.LocalQualityCenter
+import space.yardstore.app.core.quality.LocalQualityPlace
+import space.yardstore.app.core.quality.QualityFront
+import space.yardstore.app.core.quality.QualityLayer
+import space.yardstore.app.core.quality.QualityPages
+import space.yardstore.app.core.quality.QualityPlace
+import space.yardstore.app.core.quality.QualityTab
+import space.yardstore.app.core.quality.rememberQualityScreen
+import space.yardstore.app.core.quality.rememberQualityStack
+import space.yardstore.app.core.quality.sitePath
 import space.yardstore.app.core.stores.LocalAppearanceStore
 import space.yardstore.app.core.stores.LocalCartStore
 import space.yardstore.app.core.stores.LocalFollowStore
@@ -130,6 +148,7 @@ import space.yardstore.app.features.sell.SellApplicationView
 import space.yardstore.app.features.studio.LocalStudioStore
 import space.yardstore.app.features.admin.AdminOverlay
 import space.yardstore.app.features.admin.LocalAdminStore
+import space.yardstore.app.features.studio.StudioNotificationsHost
 import space.yardstore.app.features.studio.StudioRootView
 import space.yardstore.app.features.you.YouView
 import kotlin.math.sign
@@ -178,6 +197,8 @@ fun RootView(container: AppContainer) {
         LocalSavedStore provides saved,
         LocalToastCenter provides toast,
         LocalAppearanceStore provides container.appearance,
+        LocalActivityCenter provides container.activity,
+        LocalQualityCenter provides container.quality,
     ) {
         var visitedTabs by rememberSaveable { mutableStateOf(setOf(AppTab.Home.name)) }
         LaunchedEffect(router.selectedTab) { visitedTabs = visitedTabs + router.selectedTab.name }
@@ -198,16 +219,26 @@ fun RootView(container: AppContainer) {
             // this source, never inside it.
             val backdrop = rememberGlassBackdrop()
             val studioShowing = studio.isStudio
-            YardToastHost(toast, Modifier.fillMaxSize().background(Color.yard.bg)) {
+            // Something full-screen over the shopping shell: its pages stay composed but aren't on screen.
+            val covered = studioShowing || admin.showing || (studio.showsApplication && session.isSignedIn) || (studio.needsRoleChoice && router.sheet == null)
+            // Toasts wear the icons of the side they show over (Studio's screens provide their own too).
+            CompositionLocalProvider(LocalYardGlyphs provides if (studioShowing || admin.showing) YardGlyphs.Studio else YardGlyphs.Shopping) {
+             YardToastHost(toast, Modifier.fillMaxSize().background(Color.yard.bg)) {
               // Shopping and Studio: the shopping shell stays composed (its tabs keep their state)
               // but is neither placed nor drawn while Studio shows.
               Box(Modifier.fillMaxSize().hiddenWhen(studioShowing)) {
+                // The spring swings past its end, and a padding may not be below nothing (folding a phone).
                 // The tab stacks keep the same position in the tree for every window size, so
                 // rotating or unfolding never recreates a back stack.
-                Box(Modifier.fillMaxSize().glassBackdropSource(backdrop).background(Color.yard.bg).padding(start = railReserve)) {
+                Box(Modifier.fillMaxSize().glassBackdropSource(backdrop).background(Color.yard.bg).padding(start = railReserve.coerceAtLeast(0.dp))) {
                     for (tab in AppTab.entries) {
                         if (tab.name in visitedTabs) {
-                            key(tab) { TabStack(tab, router, container.tabTops, selected = router.selectedTab == tab, wide = wide) }
+                            key(tab) {
+                                val selected = router.selectedTab == tab
+                                CompositionLocalProvider(LocalScreenShown provides (selected && !covered)) {
+                                    TabStack(tab, router, container.tabTops, selected = selected, wide = wide)
+                                }
+                            }
                         }
                     }
                 }
@@ -234,17 +265,21 @@ fun RootView(container: AppContainer) {
                 }
               }
                 if (studioShowing) StudioRootView()
+                val application = studio.showsApplication && session.isSignedIn
+                val role = studio.needsRoleChoice && router.sheet == null && !studio.showsApplication
+                QualityFront(QualityLayer.Role, if (role) rememberQualityScreen(QualityPlace("role", QualityPages.ROLE)) else null)
+                QualityFront(QualityLayer.Application, if (application) rememberQualityScreen(QualityPlace("application", QualityPages.APPLICATION)) else null)
                 // "What brings you to Yard?" (once per account on this device), then the short
                 // application when they sell.
                 AnimatedVisibility(
-                    visible = studio.needsRoleChoice && router.sheet == null && !studio.showsApplication,
+                    visible = role,
                     enter = fadeIn(Motion.crossfade()),
                     exit = fadeOut(Motion.crossfade()),
                 ) {
                     RoleSelectionView()
                 }
                 AnimatedVisibility(
-                    visible = studio.showsApplication && session.isSignedIn,
+                    visible = application,
                     enter = slideInVertically(Motion.emphasized()) { it / 3 } + fadeIn(Motion.crossfade()),
                     exit = slideOutVertically(Motion.standard()) { it / 3 } + fadeOut(Motion.crossfade()),
                 ) {
@@ -252,11 +287,21 @@ fun RootView(container: AppContainer) {
                 }
                 // Admin mode: above Studio and shopping, opened from yard://admin and the admin sign-in (no switch).
                 AdminOverlay()
+             }
             }
 
             RouteSheetHost(router)
             // Notification channels, the soft "Never miss a drop" prompt and notification-tap routing.
             YardPushNotifications()
+            // Sellers: the system's notifications popup by itself, or "Notifications are off" in Studio.
+            StudioNotificationsHost(
+                covered = {
+                    admin.showing || studio.needsRoleChoice || (studio.showsApplication && session.isSignedIn) || studio.showsBrandPicker || router.sheet != null ||
+                        // Quick add and the payout account; while shopping, checkout, its confirmation and Welcome.
+                        if (studio.isStudio) studio.front?.coversTabs != false else container.tabTops[router.selectedTab] != null
+                },
+                place = { if (studio.isStudio) studio.front?.place else router.selectedTab to router.depth },
+            )
         }
 
         // Android back on a non-Home tab root goes to Home first (then leaves the app).
@@ -265,6 +310,7 @@ fun RootView(container: AppContainer) {
         }
     }
 
+    // Who is signed in first; the shopper's data (bag, follows, saved) loads after it below.
     LaunchedEffect(Unit) { session.refresh() }
     // Studio: apply the remembered mode for this account, the brand list's changes, and any Studio
     // link that arrived before the session was known (a cold start from a push).
@@ -278,10 +324,24 @@ fun RootView(container: AppContainer) {
     LaunchedEffect(session.shopper?.id ?: "signed-out", session.hasLoaded) {
         admin.sessionChanged()
     }
-    // Reload the shopper's data whenever who is signed in changes (launch, sign in, sign out).
-    LaunchedEffect(session.shopper?.id ?: "signed-out") {
+    // Sheets are their own windows, above everything: Admin takes their place instead of opening behind one.
+    LaunchedEffect(admin.showing) {
+        if (!admin.showing) return@LaunchedEffect
+        router.dismissSheet()
+        studio.showsBrandPicker = false
+    }
+    // Reload the shopper's data whenever who is signed in changes (launch, sign in, sign out),
+    // only once the first session answer is in: a bag request started under "signed-out" was
+    // cancelled when the shopper id arrived, and if it carried the server's cookie renewal the new
+    // cookie was lost (signed out 15 s later). So at launch: the session, then the bag, one after
+    // the other (like the resume path below). Nothing loads while "pending" (still connecting).
+    val shopperDataKey = if (session.hasLoaded) (session.shopper?.id ?: "signed-out") else "pending"
+    LaunchedEffect(shopperDataKey) {
+        if (shopperDataKey == "pending") return@LaunchedEffect
+        container.activity.accountChanged(session.shopper?.id)
         cart.load()
         if (session.isSignedIn) {
+            container.activity.askPicks()
             launch { follows.load() }
             launch { saved.load() }
         } else {
@@ -303,7 +363,17 @@ fun RootView(container: AppContainer) {
         }
         resumedOnce = true
     }
+    // Leaving the app: what was looked at goes now (the screens have already counted their last look).
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { container.activity.flush() }
 }
+
+/** What kind of screen a tab's root is, for the shopper's activity (Home follows its own tabs). */
+private val AppTab.activitySource: ActivitySource?
+    get() = when (this) {
+        AppTab.Home -> ActivitySource.ForYou
+        AppTab.Search -> ActivitySource.Search
+        AppTab.Bag, AppTab.You -> null
+    }
 
 /** Keeps a subtree composed but unplaced (not drawn, not touchable) while [hidden]. */
 private fun Modifier.hiddenWhen(hidden: Boolean): Modifier = layout { measurable, constraints ->
@@ -329,6 +399,9 @@ private fun TabStack(tab: AppTab, router: Router, tops: TabTopRoutes, selected: 
     val topEntry by controller.currentBackStackEntryAsState()
     val top = topEntry?.let(::shellRelevantRoute)
     LaunchedEffect(tab, top) { tops.set(tab, top) }
+    val screens = rememberQualityStack()
+    val screen = screens.top(controller)
+    if (selected) QualityTab(screen)
     val realOwner = LocalOnBackPressedDispatcherOwner.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val detached = remember(lifecycle) { DetachedBackOwner(lifecycle) }
@@ -358,20 +431,25 @@ private fun TabStack(tab: AppTab, router: Router, tops: TabTopRoutes, selected: 
                 popEnterTransition = popEnter,
                 popExitTransition = popExit,
             ) {
-                composable<TabRoot> {
-                    CompositionLocalProvider(LocalBackAction provides null, LocalTabPillClearance provides clearance.value) {
-                        when (tab) {
-                            AppTab.Home -> HomeView()
-                            AppTab.Search -> SearchView(query = "")
-                            AppTab.Bag -> BagView()
-                            AppTab.You -> YouView()
+                composable<TabRoot> { entry ->
+                    val place = screens.name(entry, tab.sitePath)
+                    CompositionLocalProvider(LocalQualityPlace provides place, LocalBackAction provides null, LocalTabPillClearance provides clearance.value) {
+                        ActivityPlaceHost(tab.activitySource) {
+                            when (tab) {
+                                AppTab.Home -> HomeView()
+                                AppTab.Search -> SearchView(query = "")
+                                AppTab.Bag -> BagView()
+                                AppTab.You -> YouView()
+                            }
                         }
                     }
                 }
-                yardRouteDestinations { _, route ->
-                    val back = remember(controller) { BackAction(isClose = false) { controller.popBackStack() } }
-                    CompositionLocalProvider(LocalBackAction provides back, LocalTabPillClearance provides 0.dp) {
-                        RouteView(route)
+                yardRouteDestinations { entry, route ->
+                    val place = screens.name(entry, route.sitePath)
+                    // A second quick tap must not take the tab's own root away.
+                    val back = remember(controller) { BackAction(isClose = false) { if (controller.previousBackStackEntry != null) controller.popBackStack() } }
+                    CompositionLocalProvider(LocalQualityPlace provides place, LocalBackAction provides back, LocalTabPillClearance provides 0.dp) {
+                        ActivityPlaceHost(route.activitySource) { RouteView(route) }
                     }
                 }
             }
@@ -379,10 +457,11 @@ private fun TabStack(tab: AppTab, router: Router, tops: TabTopRoutes, selected: 
     }
 }
 
-/** The top entry as far as [TabTopRoutes] cares: an order confirmation (with its id), checkout, or null. */
+/** The top entry as far as [TabTopRoutes] cares: an order confirmation (with its id), checkout, Welcome, or null. */
 private fun shellRelevantRoute(entry: NavBackStackEntry): Route? = when {
     entry.destination.hasRoute<Route.OrderConfirmation>() -> runCatching { entry.toRoute<Route.OrderConfirmation>() }.getOrNull()
     entry.destination.hasRoute<Route.Checkout>() -> Route.Checkout
+    entry.destination.hasRoute<Route.Welcome>() -> Route.Welcome
     else -> null
 }
 
@@ -417,6 +496,8 @@ private fun RouteSheetHost(router: Router) {
             YardToastHost(toast, Modifier.fillMaxSize()) {
                 val controller = rememberNavController()
                 val close = remember(router) { BackAction(isClose = true) { router.dismissSheet() } }
+                val screens = rememberQualityStack()
+                QualityFront(QualityLayer.Sheet, screens.top(controller).takeIf { router.sheet != null })
                 NavHost(
                     navController = controller,
                     startDestination = route,
@@ -427,9 +508,10 @@ private fun RouteSheetHost(router: Router) {
                     popExitTransition = popExit,
                 ) {
                     yardRouteDestinations { entry, r ->
+                        val place = screens.name(entry, r.sitePath)
                         val isRoot = remember(entry) { controller.previousBackStackEntry == null }
-                        val back = if (isRoot) close else BackAction(isClose = false) { controller.popBackStack() }
-                        CompositionLocalProvider(LocalBackAction provides back, LocalTabPillClearance provides 0.dp) {
+                        val back = if (isRoot) close else BackAction(isClose = false) { if (controller.previousBackStackEntry != null) controller.popBackStack() }
+                        CompositionLocalProvider(LocalQualityPlace provides place, LocalBackAction provides back, LocalTabPillClearance provides 0.dp) {
                             RouteView(r)
                         }
                     }

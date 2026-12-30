@@ -11,11 +11,17 @@ data class Session(
     val shopper: Shopper? = null,
     val brand: BrandMember? = null,
     val sampleData: Boolean = false,
+    /** Yard's own team is signed in to the Control Center on this device (the profile itself is `AdminStore`'s). */
+    val admin: SessionAdmin? = null,
 ) {
     companion object {
         val signedOut = Session(shopper = null, brand = null, sampleData = false)
     }
 }
+
+/** Only that there is one; nothing of it is read here. */
+@Serializable
+data class SessionAdmin(val role: String = "")
 
 /** The signed-in shopper. */
 @Serializable
@@ -107,7 +113,12 @@ data class BrandMember(
 
     fun can(permission: String): Boolean = permission in permissions
     /** Payouts are visible to roles owner, admin and finance only. */
-    val seesPayouts: Boolean get() = role == "owner" || role == "admin" || role == "finance"
+    val seesPayouts: Boolean get() = seesPayouts(role)
     /** Refunds: `orders.fulfil` and role owner/admin. */
     val canRefund: Boolean get() = can("orders.fulfil") && (role == "owner" || role == "admin")
+
+    companion object {
+        /** [seesPayouts] for a role known before the brand session is open (`shopper.brands`). */
+        fun seesPayouts(role: String?): Boolean = role == "owner" || role == "admin" || role == "finance"
+    }
 }

@@ -60,14 +60,14 @@ enum AdminPage: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    var systemImage: String {
+    var icon: YardIcon {
         switch self {
-        case .home: return "house"
-        case .onboard: return "storefront"
-        case .payouts: return "banknote"
-        case .review: return "checkmark.seal"
-        case .support: return "lifepreserver"
-        case .users: return "person.2"
+        case .home: return .house
+        case .onboard: return .storefront
+        case .payouts: return .wallet
+        case .review: return .sealCheck
+        case .support: return .lifebuoy
+        case .users: return .users
         }
     }
 
@@ -146,25 +146,26 @@ enum AdminTab: String, CaseIterable, Identifiable, Hashable, Sendable {
         }
     }
 
-    var systemImage: String {
+    var icon: YardIcon {
         switch self {
-        case .home: return "house"
-        case .payouts: return "banknote"
-        case .review: return "checkmark.seal"
-        case .support: return "lifepreserver"
-        case .users: return "person.2"
-        case .me: return "person"
+        case .home: return .house
+        case .payouts: return .wallet
+        case .review: return .sealCheck
+        case .support: return .lifebuoy
+        case .users: return .users
+        case .me: return .user
         }
     }
 
-    var selectedSystemImage: String {
+    /// The filled icon while the tab is selected.
+    var selectedIcon: YardIcon {
         switch self {
-        case .home: return "house.fill"
-        case .payouts: return "banknote.fill"
-        case .review: return "checkmark.seal.fill"
-        case .support: return "lifepreserver.fill"
-        case .users: return "person.2.fill"
-        case .me: return "person.fill"
+        case .home: return .houseFill
+        case .payouts: return .walletFill
+        case .review: return .sealCheckFill
+        case .support: return .lifebuoyFill
+        case .users: return .usersFill
+        case .me: return .userFill
         }
     }
 
@@ -244,19 +245,11 @@ struct AdminOverview: Decodable, Sendable {
     struct Orders: Decodable, Sendable { let total: Int; let last30: Int; let paid30: Int }
     struct Sales: Decodable, Sendable, Equatable { let currency: String; let minor: Int }
     struct Day: Decodable, Sendable { let day: String; let signups: Int; let orders: Int }
-    /// Paid sales of one UTC day in one currency (the same sales as `sales30`).
-    struct SalesDay: Decodable, Sendable, Equatable { let day: String; let currency: String; let minor: Int }
     let accounts: Accounts
     let brands: Brands
     let orders: Orders
     let sales30: [Sales]
     let daily: [Day]
-    /// Paid sales per UTC day and currency for the same 30 days; a day with no sales may be absent.
-    /// nil from a server older than this field (Home then keeps the 30-day total only).
-    let salesDaily: [SalesDay]?
-
-    /// Today (UTC) is the last point of the 30-day series.
-    var today: Day? { daily.last }
 }
 
 /// GET /api/admin/finance/overview (owner and finance), reading only the payout queue: one row per

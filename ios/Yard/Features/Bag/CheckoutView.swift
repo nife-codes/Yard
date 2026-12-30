@@ -3,8 +3,9 @@ import UIKit
 
 /// Checkout (website: /checkout, src/components/market/checkout/checkout-flow.tsx + steps.tsx +
 /// order-summary.tsx). One scrolling page: contact, delivery address, shipping per brand (from the
-/// server's quote), payment method, order summary, and a bottom "Pay" pill. Payment happens on the
-/// provider's hosted page (Paystack / Bachs) opened in-app; see `CheckoutModel`.
+/// server's quote), payment method, order summary, and a bottom "Slide to pay · total" slider
+/// (`PayBarState`). Payment happens on the provider's hosted page (Paystack / Bachs) opened
+/// in-app; see `CheckoutModel`.
 @MainActor
 struct CheckoutView: View {
     @Environment(CartStore.self) private var cartStore
@@ -13,12 +14,11 @@ struct CheckoutView: View {
     @Environment(ToastCenter.self) private var toast
 
     @State private var model: CheckoutModel
-    @State private var payTaps: Int = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focused: Field?
 
     enum Field: Hashable {
-        case name, phone, line1, line2, city, region, postcode
+        case name, phone, line1, line2, city, region, postcode, promo
     }
 
     /// Previews and snapshots: the location line in a fixed state.
@@ -52,6 +52,9 @@ struct CheckoutView: View {
                 if Task.isCancelled { return }
                 await model.loadQuotes()
             }
+            .task { await model.checkPromoSupport() }
+            // The codes are priced again whenever the pieces they take something off change.
+            .task(id: model.promoKey) { await model.recheckPromos() }
             .task(id: model.courierKey ?? "") {
                 // Live courier prices once the address is complete (debounced like the city), and
                 // again every 20 minutes: the server holds a quote for 30.
@@ -62,7 +65,8 @@ struct CheckoutView: View {
                 }
             }
             .onAppear {
-                if session.hasLoaded && !session.isSignedIn { router.present(.signIn) }
+                // Only when the server said nobody is signed in, never after a failed read.
+                if session.isConfirmedSignedOut { router.present(.signIn) }
             }
             .onDisappear { model.cancelPolling() }
             .onChange(of: model.completedCheckoutId) { _, id in
@@ -92,7 +96,6 @@ struct CheckoutView: View {
                 }
                 .ignoresSafeArea()
             }
-            .sensoryFeedback(.impact(weight: .medium), trigger: payTaps)
             .sensoryFeedback(.success, trigger: model.completedCheckoutId)
     }
 
@@ -113,6 +116,9 @@ struct CheckoutView: View {
                     message: "One account keeps the orders from every brand in this bag, and their tracking, in one place. Your bag stays as it is."
                 ) { router.present(.signIn) }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear {
+                    if cartStore.cart?.lines.isEmpty == false { Funnel.shared.checkout(.signIn) }
+                }
             }
         } else if let cart = model.cart {
             if cart.lines.isEmpty && model.phase != .done {
@@ -122,6 +128,9 @@ struct CheckoutView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 form(cart)
+                    .onChange(of: model.funnelStep, initial: true) { _, step in
+                        if let step { Funnel.shared.checkoutReached(step) }
+                    }
             }
         } else if let error = model.quotes.error {
             EmptyState.error(error) { await model.loadQuotes() }
@@ -134,6 +143,13 @@ struct CheckoutView: View {
     // MARK: Form
 
     private func form(_ cart: Cart) -> some View {
+        // The pay bar scrolls the page: to the first problem (locked slider) or to Payment ("Change").
+        ScrollViewReader { scroll in
+            formScroll(cart, scroll: scroll)
+        }
+    }
+
+    private func formScroll(_ cart: Cart, scroll: ScrollViewProxy) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.xl) {
                 VStack(alignment: .leading, spacing: Spacing.m) {
@@ -154,9 +170,13 @@ struct CheckoutView: View {
                 }
 
                 contactSection
+                    .id(CheckoutPart.contact)
                 addressSection
+                    .id(CheckoutPart.address)
                 shippingSection(cart)
+                    .id(CheckoutPart.shipping)
                 paymentSection
+                    .id(CheckoutPart.payment)
                 summarySection(cart)
 
                 Text("Delivery dates are estimates, not guarantees. They skip weekends and public holidays. Import duties, if any, are collected by the courier on delivery.")
@@ -169,7 +189,7 @@ struct CheckoutView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            payBar(cart)
+            payBar(scroll: scroll)
         }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -452,8 +472,47 @@ struct CheckoutView: View {
                 }
             }
             Divider().overlay(Color.yard.line)
+            if model.promoOpen || model.canAddPromo {
+                CheckoutPromoLine(
+                    isOpen: model.promoOpen,
+                    hasCode: !model.promoCodes.isEmpty,
+                    text: Binding(get: { model.promoDraft }, set: { model.typePromo($0) }),
+                    message: model.promoMessage,
+                    isChecking: model.promoChecking,
+                    focused: $focused,
+                    onOpen: {
+                        model.openPromo()
+                        // The field is there from the next turn on.
+                        Task { @MainActor in focused = .promo }
+                    },
+                    onApply: { applyPromo() }
+                )
+                .disabled(model.isBusy)
+            } else if let message = model.promoMessage {
+                CheckoutFieldMessage(error: nil, hint: message)
+            }
             CheckoutSummaryRow(title: "Subtotal") {
                 PriceText(minor: cart.subtotalMinor, currency: cart.currency, font: .yardBodyEmphasis)
+            }
+            ForEach(model.promoRows) { row in
+                CheckoutPromoRow(
+                    code: row.code,
+                    amount: row.discountMinor.map { PromoCodes.amountText($0, currency: cart.currency) },
+                    isChecking: model.promoChecking
+                ) {
+                    model.removePromo(row.code)
+                }
+                .disabled(model.isBusy)
+            }
+            if model.promosUnchecked {
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    CheckoutFieldMessage(error: PromoCodes.unchecked, hint: nil)
+                    YardButton("Retry", style: .secondary, size: .small, fullWidth: false) {
+                        Task { @MainActor in await model.recheckPromos() }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(model.isBusy)
             }
             CheckoutSummaryRow(title: cart.groups.count == 1 ? "Shipping" : "Shipping, \(cart.groups.count) brands") {
                 if let s = model.shippingMinor {
@@ -490,15 +549,22 @@ struct CheckoutView: View {
             }
             Divider().overlay(Color.yard.line)
             CheckoutSummaryRow(title: model.totalMinor == nil ? "Subtotal" : "Total", emphasized: true) {
-                PriceText(minor: model.totalMinor ?? cart.subtotalMinor, currency: cart.currency, font: .yardNumber(22))
+                // Before delivery is priced: the pieces, after any promo code.
+                PriceText(minor: model.totalMinor ?? model.itemsMinor, currency: cart.currency, font: .yardNumber(22))
             }
         }
+        // The promo code field and its row come and go.
+        .animation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion), value: model.promoOpen)
+        .animation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion), value: model.promoRows)
+        .animation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion), value: model.promosUnchecked)
     }
 
     // MARK: Pay bar
 
-    private func payBar(_ cart: Cart) -> some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
+    private func payBar(scroll: ScrollViewProxy) -> some View {
+        let state = model.payBarState
+        let reveal: (() -> Void)? = state.canReveal ? { revealPayProblems(scroll: scroll) } : nil
+        return VStack(alignment: .leading, spacing: Spacing.s) {
             if model.phase == .confirming || model.phase == .paying {
                 HStack(spacing: Spacing.s) {
                     ProgressView().controlSize(.small).tint(Color.yard.violet)
@@ -518,7 +584,7 @@ struct CheckoutView: View {
                     .foregroundStyle(Color.yard.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let pending = model.pendingCheckoutId {
+            if let pending = model.pendingCheckoutId, !model.isBusy {
                 YardButton("View order status", style: .secondary, size: .small, fullWidth: false) {
                     cartStore.reset()
                     Task { @MainActor in await cartStore.load() }
@@ -526,27 +592,29 @@ struct CheckoutView: View {
                     router.push(.orderConfirmation(checkoutId: pending))
                 }
             }
-            HStack(spacing: Spacing.m) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.totalMinor == nil ? "Subtotal" : "Total")
-                        .font(.yardCaption)
-                        .foregroundStyle(Color.yard.ink2)
-                    PriceText(minor: model.totalMinor ?? cart.subtotalMinor, currency: cart.currency, font: .yardNumber(22))
-                        .yardNumericTransition(Double(model.totalMinor ?? cart.subtotalMinor))
+            VStack(alignment: .leading, spacing: 0) {
+                // Kept (inactive) while the payment runs, so the bar doesn't jump as the slide completes.
+                if model.methods.count > 1 && model.phase != .done && !model.paymentsClosed {
+                    payingWithRow(scroll: scroll)
+                        .disabled(model.isBusy)
+                        .opacity(model.isBusy ? 0.5 : 1)
                 }
-                Spacer(minLength: Spacing.s)
-                YardButton(
-                    "Pay",
-                    systemImage: "lock.fill",
-                    isLoading: model.phase == .starting || model.phase == .confirming || model.phase == .paying,
-                    fullWidth: false
+                // The total is in the label; locked, it says what's missing (a tap shows where).
+                // No success from the slider itself: the knob waits for the payment's answer, and
+                // the success haptic stays on `completedCheckoutId` above.
+                SlideToConfirm(
+                    state.title,
+                    isLoading: state.isWorking,
+                    isEnabled: !state.isLocked,
+                    celebratesOnComplete: false,
+                    idleHint: true,
+                    accessibilityTitle: state.accessibilityTitle,
+                    locksWhenDisabled: state.isLocked
                 ) {
-                    payTaps += 1
                     focused = nil
                     Task { @MainActor in await model.pay() }
                 }
-                .frame(minWidth: 150)
-                .disabled(model.paymentsClosed || model.phase == .done || !model.optionsReady)
+                .onLockedTap(reveal)
             }
         }
         .padding(.horizontal, Spacing.gutter)
@@ -557,17 +625,85 @@ struct CheckoutView: View {
         .animation(Motion.resolved(Motion.spring, reduceMotion: reduceMotion), value: model.phase)
     }
 
-    /// Where this checkout is, from its real state: details until Pay is tapped, then paying,
-    /// then done (the bag step is always behind you here).
+    /// "Paying with Card · Change" above the slider when there is a real choice of method: jumps
+    /// to the Payment section.
+    private func payingWithRow(scroll: ScrollViewProxy) -> some View {
+        let method = model.effectiveMethod
+        let name = method.title(country: model.country)
+        return Button {
+            focused = nil
+            withAnimation(Motion.resolved(Motion.spring, reduceMotion: reduceMotion)) {
+                scroll.scrollTo(CheckoutPart.payment, anchor: .top)
+            }
+        } label: {
+            HStack(spacing: Spacing.xs) {
+                Image(systemName: method.systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.yard.ink2)
+                Text("Paying with \(name)")
+                    .font(.yardCallout)
+                    .foregroundStyle(Color.yard.ink2)
+                    .lineLimit(1)
+                Text("·")
+                    .font(.yardCallout)
+                    .foregroundStyle(Color.yard.ink3)
+                Text("Change")
+                    .font(.yardCallout.weight(.semibold))
+                    .foregroundStyle(Color.yard.ink)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Paying with \(name)"))
+        .accessibilityHint(Text("Double-tap to change how you pay."))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// The locked slider was tapped: Pay's checks without paying (field errors and the message
+    /// show), a warning, and the first problem scrolled into view.
+    private func revealPayProblems(scroll: ScrollViewProxy) {
+        focused = nil
+        model.revealPayProblems()
+        Haptics.warning()
+        if let part = model.firstPayProblemPart {
+            withAnimation(Motion.resolved(Motion.spring, reduceMotion: reduceMotion)) {
+                scroll.scrollTo(part, anchor: .top)
+            }
+        }
+    }
+
+    /// Where this checkout is, from its real state: details until the total is known and the
+    /// slider is ready, then pay, then done (the bag step is always behind you here).
     private var checkoutStage: CheckoutStages.Stage {
         switch model.phase {
         case .done: return .done
         case .starting, .paying, .confirming: return .pay
-        case .idle: return .details
+        case .idle: return model.payBarState.isReady ? .pay : .details
         }
     }
 
     // MARK: Actions
+
+    /// Applies the typed promo code. What happened is felt and read out: what it saves, or why it
+    /// doesn't work.
+    private func applyPromo() {
+        let code = PromoCodes.clean(model.promoDraft)
+        Task { @MainActor in
+            await model.applyPromo()
+            if let minor = model.promoRows.first(where: { $0.code == code })?.discountMinor, !model.promoOpen {
+                focused = nil
+                Haptics.success()
+                let saved = Formatters.price(minor: minor, currency: model.cart?.currency ?? model.chargeCurrency)
+                UIAccessibility.post(notification: .announcement, argument: "\(code) saves you \(saved).")
+            } else if let message = model.promoMessage {
+                Haptics.warning()
+                UIAccessibility.post(notification: .announcement, argument: message)
+            }
+        }
+    }
 
     private func removeBrand(_ group: CartGroup, in cart: Cart) {
         let ids = cart.lines(in: group).map { $0.variantId }
@@ -820,6 +956,104 @@ struct CheckoutFixedField: View {
     }
 }
 
+/// The order summary's promo code line: "Add promo code" ("Add another promo code" with one on), or
+/// the field with Apply once it is open. What a code saves is `CheckoutPromoRow`, under the subtotal.
+struct CheckoutPromoLine: View {
+    let isOpen: Bool
+    var hasCode: Bool = false
+    @Binding var text: String
+    /// Why the code doesn't work, or a note about another one while the field is closed.
+    let message: String?
+    let isChecking: Bool
+    var focused: FocusState<CheckoutView.Field?>.Binding
+    let onOpen: () -> Void
+    let onApply: () -> Void
+
+    var body: some View {
+        if isOpen {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                CheckoutFieldLabel(label: "Promo code", optional: false)
+                HStack(spacing: Spacing.s) {
+                    TextField("", text: $text)
+                        .font(.yardBody)
+                        .foregroundStyle(Color.yard.ink)
+                        .keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled(true)
+                        .submitLabel(.done)
+                        .onSubmit(onApply)
+                        .focused(focused, equals: .promo)
+                        .padding(.horizontal, Spacing.m)
+                        .frame(minHeight: 48)
+                        .background(Color.yard.surface2, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
+                                .strokeBorder(message == nil ? Color.clear : Color.yard.danger, lineWidth: 1)
+                        )
+                        .accessibilityLabel(Text("Promo code"))
+                    YardButton("Apply", style: .secondary, size: .medium, isLoading: isChecking, fullWidth: false, action: onApply)
+                        .disabled(PromoCodes.clean(text).isEmpty)
+                }
+                CheckoutFieldMessage(error: message, hint: nil)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: onOpen) {
+                    HStack(spacing: Spacing.xs) {
+                        Text(hasCode ? "Add another promo code" : "Add promo code")
+                            .font(.yardCallout.weight(.semibold))
+                            .foregroundStyle(Color.yard.ink)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                CheckoutFieldMessage(error: nil, hint: message)
+            }
+        }
+    }
+}
+
+/// "Promo WELCOME10   −₦2,500" with a button that takes the code off. Without an amount until the
+/// server has priced the code for this bag, as the Shipping row until delivery is.
+struct CheckoutPromoRow: View {
+    let code: String
+    let amount: String?
+    var isChecking: Bool = false
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: Spacing.xs) {
+            Text(PromoCodes.rowTitle(code))
+                .font(.yardCallout)
+                .foregroundStyle(Color.yard.ink2)
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.yard.ink3)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Remove promo code \(code)"))
+            // The tap area is 44 points; the row stays as tall as its neighbours.
+            .padding(.vertical, -12)
+            Spacer(minLength: Spacing.s)
+            if let amount {
+                Text(amount)
+                    .font(.yardBodyEmphasis.monospacedDigit())
+                    .foregroundStyle(Color.yard.ink)
+                    .fixedSize()
+            } else if isChecking {
+                Skeleton(shape: .capsule).frame(width: 56, height: 14)
+            } else {
+                Text("—").font(.yardBodyEmphasis).foregroundStyle(Color.yard.ink3)
+            }
+        }
+    }
+}
+
 struct CheckoutFieldLabel: View {
     let label: String
     let optional: Bool
@@ -842,9 +1076,19 @@ struct CheckoutFieldMessage: View {
     let error: String?
     let hint: String?
 
+    @Environment(\.yardIconSet) private var iconSet
+
     var body: some View {
         if let error {
-            Label(error, systemImage: "exclamationmark.circle")
+            Label {
+                Text(error)
+            } icon: {
+                if iconSet == .yard {
+                    YardIconView(.warningCircle, size: 16, scalesWithText: true)
+                } else {
+                    Image(systemName: "exclamationmark.circle")
+                }
+            }
                 .font(.yardCaption)
                 .foregroundStyle(Color.yard.danger)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1294,5 +1538,40 @@ private func checkoutPreviewModel() -> CheckoutModel {
 #Preview("CheckoutView — light") {
     NavigationStack { CheckoutView(previewModel: checkoutPreviewModel()) }
         .yardPreviewEnvironment()
+        .preferredColorScheme(.light)
+}
+
+/// The promo code line in each state (previews only).
+private struct CheckoutPromoPreview: View {
+    @FocusState private var focused: CheckoutView.Field?
+
+    var body: some View {
+        CheckoutSection(title: "Order summary", subtitle: nil) {
+            line(isOpen: false)
+            line(isOpen: true, text: "WELCOME10", isChecking: true)
+            line(isOpen: true, text: "SAVE20", message: "This code has ended.")
+            line(isOpen: false, hasCode: true)
+            CheckoutPromoRow(code: "WELCOME10", amount: PromoCodes.amountText(250_000, currency: "NGN")) {}
+            CheckoutPromoRow(code: "SAVE20", amount: nil, isChecking: true) {}
+            CheckoutPromoRow(code: "SAVE20", amount: nil) {}
+            CheckoutFieldMessage(error: PromoCodes.unchecked, hint: nil)
+        }
+        .padding(Spacing.gutter)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .yardScreenBackground()
+    }
+
+    private func line(isOpen: Bool, hasCode: Bool = false, text: String = "", message: String? = nil, isChecking: Bool = false) -> some View {
+        CheckoutPromoLine(isOpen: isOpen, hasCode: hasCode, text: .constant(text), message: message, isChecking: isChecking, focused: $focused, onOpen: {}, onApply: {})
+    }
+}
+
+#Preview("Promo code — dark") {
+    CheckoutPromoPreview()
+        .preferredColorScheme(.dark)
+}
+
+#Preview("Promo code — light") {
+    CheckoutPromoPreview()
         .preferredColorScheme(.light)
 }

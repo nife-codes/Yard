@@ -16,6 +16,7 @@ struct RoleChoiceView: View {
     var body: some View {
         NavigationStack(path: $path) {
             content
+                .watchedScreen(QualityPath.welcome, in: .cover)
                 .navigationDestination(for: SellerFlowRoute.self) { route in
                     switch route {
                     case .application:
@@ -24,6 +25,7 @@ struct RoleChoiceView: View {
                 }
         }
         .tint(Color.yard.ink)
+        .environment(\.yardIconSet, .yard)
     }
 
     private var content: some View {
@@ -123,7 +125,7 @@ struct RoleChoiceCard: View {
                     .multilineTextAlignment(.leading)
                 HStack(spacing: Spacing.s) {
                     Text(cta).font(.yardBodyEmphasis)
-                    Image(systemName: "arrow.right").font(.system(size: 15, weight: .bold))
+                    YardIconView(.arrowRightBold, size: 18)
                 }
                 .foregroundStyle(Color.yard.onPhoto)
                 .padding(.horizontal, Spacing.l)

@@ -50,6 +50,8 @@ final class BrandProfileModel {
     /// The last next-page fetch failed: the view shows a "Load more" button to retry.
     private(set) var productsLoadMoreFailed: Bool = false
     private(set) var productsError: String?
+    /// When the first page arrived: a piece marked "Not for me" after that leaves this list at once.
+    @ObservationIgnored private(set) var loadedAt: Date = .distantPast
 
     private(set) var drops: [Drop] = []
     private(set) var dropsHasMore: Bool = false
@@ -59,13 +61,18 @@ final class BrandProfileModel {
     /// Real follower count from the API; nil until known (then the stat is omitted).
     private(set) var followers: Int?
 
+    /// The shop's own colours, or Yard's when it has none. A shop seen before opens in them.
+    private(set) var theme: ShopTheme = ShopTheme()
+
     init(handle: String) {
         self.handle = handle
+        self.theme = ShopTheme(ShopPaletteMemory.palette(for: handle))
     }
 
     /// Preview-only initializer with already-loaded values.
     init(previewStorefront: PublicStorefront, story: String?, products: [Product], followers: Int?, drops: [Drop] = []) {
         self.handle = previewStorefront.brand.handle
+        self.theme = ShopTheme(previewStorefront.storefront?.config.shopPalette)
         self.storefront = previewStorefront
         self.story = story
         self.products = products
@@ -76,6 +83,9 @@ final class BrandProfileModel {
     }
 
     var brand: StorefrontBrand? { storefront?.brand }
+
+    /// The pieces as they show: without the ones just marked "Not for me".
+    var visibleProducts: [Product] { PersonalPicks.shared.visible(products, loadedAt: loadedAt) }
     var collections: [StorefrontCollection] { storefront?.collections ?? [] }
 
     /// The hero: the storefront cover, else the first product photo.
@@ -85,6 +95,11 @@ final class BrandProfileModel {
             if let url = product.coverURL { return url }
         }
         return nil
+    }
+
+    /// No photo yet, but the products (which may bring one) haven't answered.
+    var heroPending: Bool {
+        heroURL == nil && productsTotal == nil && productsError == nil
     }
 
     /// Drops worth showing (drafts and cancelled ones are left out).
@@ -114,6 +129,7 @@ final class BrandProfileModel {
             }
             let extras = try? decoder.decode(BrandsStorefrontExtras.self, from: data)
             storefront = decoded
+            setPalette(decoded.storefront?.config.shopPalette)
             let rawStory = extras?.brand?.story?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let intro = decoded.storefront?.config.intro.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             story = !rawStory.isEmpty ? rawStory : (!intro.isEmpty ? intro : nil)
@@ -122,6 +138,9 @@ final class BrandProfileModel {
             if let apiError = error as? APIError {
                 if apiError.isCancelled { return }
                 if apiError.isNotFound {
+                    // No shop to dress: Yard's own look, even just after a save.
+                    _ = ShopPaletteMemory.answered(nil, for: handle)
+                    theme = ShopTheme()
                     phase = .notFound(apiError.message)
                     return
                 }
@@ -144,6 +163,7 @@ final class BrandProfileModel {
         productsLoadMoreFailed = false
         do {
             let page = try await APIClient.shared.get("/api/catalog/products", query: productQuery(brandId: brandId, offset: 0), as: ProductsPage.self)
+            loadedAt = Date()
             products = page.products
             productsTotal = page.total
             productsNextOffset = page.nextOffset
@@ -206,6 +226,13 @@ final class BrandProfileModel {
         if let counts = try? await follows.followerCounts(for: [brandId]), let n = counts[brandId] {
             followers = n
         }
+    }
+
+    /// The colours the storefront came with (nil: the classic look), remembered for the next visit. Just
+    /// after the seller saved new ones on this phone, those: the answer can be a little old.
+    private func setPalette(_ answer: ShopPalette?) {
+        let palette = ShopPaletteMemory.answered(answer, for: handle)
+        if palette != theme.palette { theme = ShopTheme(palette) }
     }
 
     /// After a follow/unfollow the server returns the new count.

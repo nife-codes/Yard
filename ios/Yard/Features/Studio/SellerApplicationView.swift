@@ -20,6 +20,15 @@ final class SellerApplicationModel {
     private(set) var refusal: Refusal?
     /// An application already waiting (GET /api/studio/apply).
     private(set) var waiting: StudioApplication?
+    /// `checkExisting()` answered, or couldn't: the questions are really being asked.
+    private(set) var isChecked: Bool = false
+
+    /// The website's setup step this screen stands for (Docs/activity.md); nil while there is
+    /// nothing to fill in.
+    var funnelStep: SellerFunnelStep? {
+        guard isChecked, waiting == nil, result == nil else { return nil }
+        return step.funnelStep
+    }
 
     struct Refusal: Equatable {
         enum Action: Equatable { case openWebsite, openStudio, none }
@@ -44,6 +53,7 @@ final class SellerApplicationModel {
     }
 
     func checkExisting() async {
+        defer { isChecked = true }
         guard let existing = try? await StudioAPI.application() else { return }
         if existing.isWaiting { waiting = existing }
     }
@@ -93,11 +103,16 @@ final class SellerApplicationModel {
         defer { submitting = false }
         do {
             result = try await StudioAPI.apply(body)
+            Funnel.shared.sellerSetup(.submitted)
             return true
         } catch let error as APIError {
+            if !error.isCancelled {
+                Funnel.shared.sellerSetup(.submitFailed, detail: Funnel.detail(for: error))
+            }
             handle(error)
             return false
         } catch {
+            Funnel.shared.sellerSetup(.submitFailed, detail: Funnel.detail(for: error))
             problem = APIError.message(for: error)
             return false
         }
@@ -160,12 +175,18 @@ struct SellerApplicationView: View {
         .yardScreenBackground()
         .toolbar(.hidden, for: .navigationBar)
         .youWebPage($webPage)
+        .onChange(of: model.funnelStep) { _, step in
+            if let step { Funnel.shared.sellerSetupReached(step) }
+        }
         .task {
+            if !model.isChecked { Funnel.shared.sellerSetupOpened() }
             await model.checkExisting()
             await model.loadCategories()
         }
         .sensoryFeedback(.error, trigger: model.problem) { _, new in new != nil }
         .sensoryFeedback(.selection, trigger: model.step)
+        // Here, not where it is shown: three places open it, each its own way.
+        .watchedScreen(QualityPath.sellerSetup, in: .cover)
     }
 
     // MARK: Flow
@@ -187,7 +208,7 @@ struct SellerApplicationView: View {
                             removal: .opacity
                         ))
                     if let problem = model.problem {
-                        Label(problem, systemImage: "exclamationmark.circle.fill")
+                        Label { Text(problem) } icon: { YardIconView(.warningCircleFill, size: 20, scalesWithText: true) }
                             .font(.yardCallout)
                             .foregroundStyle(Color.yard.danger)
                             .fixedSize(horizontal: false, vertical: true)
@@ -209,12 +230,12 @@ struct SellerApplicationView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: Spacing.m) {
             HStack(spacing: Spacing.s) {
-                GlassIconButton(systemImage: "xmark", accessibilityLabel: "Close", size: 40) {
+                GlassIconButton(icon: .xBold, accessibilityLabel: "Close", size: 40) {
                     Haptics.impact(.light)
                     onClose()
                 }
                 if model.step != .name {
-                    GlassIconButton(systemImage: "chevron.left", accessibilityLabel: "Back", size: 40) {
+                    GlassIconButton(icon: .caretLeftBold, accessibilityLabel: "Back", size: 40) {
                         Haptics.selection()
                         withAnimation(Motion.resolved(Motion.spring, reduceMotion: reduceMotion)) { model.back() }
                     }
@@ -266,18 +287,27 @@ struct SellerApplicationView: View {
     private var footer: some View {
         VStack(spacing: Spacing.s) {
             if model.step == .submit {
-                if !model.form.isComplete {
-                    Text("Add the missing details to apply.")
-                        .font(.yardCaption)
-                        .foregroundStyle(Color.yard.ink2)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-                SlideToConfirm("Slide to submit", systemImage: "paperplane.fill", isLoading: model.submitting, isEnabled: model.form.isComplete) {
+                // Like checkout's "Slide to pay": locked with what's missing until every answer is
+                // in (a tap jumps to the first one); no success before the server's answer.
+                SlideToConfirm(
+                    model.form.isComplete ? "Slide to apply" : "Add the missing details to apply",
+                    icon: .paperPlaneTilt,
+                    isLoading: model.submitting,
+                    isEnabled: model.form.isComplete,
+                    celebratesOnComplete: false,
+                    idleHint: true,
+                    accessibilityTitle: model.form.isComplete ? "Apply to sell on Yard" : nil,
+                    locksWhenDisabled: true
+                ) {
                     Task { @MainActor in
                         let ok = await model.submit()
-                        if !ok { Haptics.error() }
+                        if ok { Haptics.success() } else { Haptics.error() }
                     }
+                }
+                .onLockedTap {
+                    Haptics.warning()
+                    // Nothing is sent while answers are missing: submit() opens the first one.
+                    Task { @MainActor in _ = await model.submit() }
                 }
             } else {
                 HStack(spacing: Spacing.s) {
@@ -290,7 +320,7 @@ struct SellerApplicationView: View {
                     } label: {
                         HStack(spacing: Spacing.s) {
                             Text("Continue").font(.yardBodyEmphasis)
-                            Image(systemName: "arrow.right").font(.system(size: 15, weight: .bold))
+                            YardIconView(.arrowRightBold, size: 18)
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 56)
@@ -380,12 +410,11 @@ struct SellerApplicationView: View {
             Text("Add one or both. Yard's team looks at them to review your shop.")
                 .font(.yardCallout)
                 .foregroundStyle(Color.yard.ink2)
-            field("Instagram, like @yourshop", text: $model.form.instagram, icon: "at", keyboard: .twitter)
-            field("Website, like yourshop.com", text: $model.form.website, icon: "globe", keyboard: .URL)
+            field("Instagram, like @yourshop", text: $model.form.instagram, icon: .instagramLogo, keyboard: .twitter)
+            field("Website, like yourshop.com", text: $model.form.website, icon: .globeSimple, keyboard: .URL)
             if model.form.hasWebsite {
                 HStack(alignment: .top, spacing: Spacing.m) {
-                    Image(systemName: "sparkle.magnifyingglass")
-                        .font(.system(size: 18, weight: .semibold))
+                    YardIconView(.magnifyingGlass, size: 22)
                         .foregroundStyle(Color.yard.studio)
                     Text("Yard will scan your website so reviewers see your products ready. Nothing is created or published by the scan.")
                         .font(.yardCallout)
@@ -401,10 +430,9 @@ struct SellerApplicationView: View {
         .animation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion), value: model.form.hasWebsite)
     }
 
-    private func field(_ placeholder: String, text: Binding<String>, icon: String, keyboard: UIKeyboardType) -> some View {
+    private func field(_ placeholder: String, text: Binding<String>, icon: YardIcon, keyboard: UIKeyboardType) -> some View {
         HStack(spacing: Spacing.m) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .semibold))
+            YardIconView(icon, size: 20)
                 .foregroundStyle(Color.yard.ink2)
                 .frame(width: 24)
             TextField(placeholder, text: text)
@@ -450,7 +478,7 @@ struct SellerApplicationView: View {
 
     private var locationStep: some View {
         VStack(alignment: .leading, spacing: Spacing.l) {
-            field("City", text: $model.form.city, icon: "mappin.and.ellipse", keyboard: .default)
+            field("City", text: $model.form.city, icon: .mapPin, keyboard: .default)
                 .textInputAutocapitalization(.words)
             VStack(alignment: .leading, spacing: Spacing.s) {
                 Text("Country")
@@ -519,8 +547,7 @@ struct SellerApplicationView: View {
                 }
                 Spacer(minLength: 0)
                 if status == .complete {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 13, weight: .semibold))
+                    YardIconView(.pencilSimple, size: 16)
                         .foregroundStyle(Color.yard.ink3)
                 } else {
                     Text(status.actionTitle)
@@ -545,11 +572,11 @@ struct SellerApplicationView: View {
                 .fixedSize(horizontal: false, vertical: true)
             switch refusal.action {
             case .openWebsite:
-                YardButton("Open the website", systemImage: "safari", style: .secondary, size: .medium) {
+                YardButton("Open the website", icon: .arrowSquareOut, style: .secondary, size: .medium) {
                     webPage = YouWebPage(url: Config.webURL("/studio/onboarding"))
                 }
             case .openStudio:
-                YardButton("Open Studio", systemImage: "storefront", style: .primary, size: .medium) {
+                YardButton("Open Studio", icon: .storefront, style: .primary, size: .medium) {
                     Task { @MainActor in
                         await session.refresh()
                         studio.enterStudio()

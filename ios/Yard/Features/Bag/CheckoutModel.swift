@@ -54,6 +54,28 @@ final class CheckoutModel {
     /// The shopper's display currency (CartStore.currency); the checkout may charge in another.
     var displayCurrency: String = "USD"
 
+    // MARK: Promo codes (PromoCodes.swift)
+
+    /// The server takes promo codes: the "Add promo code" line shows.
+    private(set) var takesPromos: Bool
+    /// The codes on this checkout, each once. What each one saves is in `promos`.
+    private(set) var promoCodes: [String]
+    /// What the codes take off, as the server last said, and the bag (`promoKey`) it said it about.
+    private var promoAnswer: [AppliedPromo] = []
+    private var promoPricedFor: String?
+    /// Why the codes couldn't be priced the last time they were asked about.
+    private var promoFailure: APIError?
+    /// The field is open, and what is typed in it.
+    private(set) var promoOpen: Bool = false
+    private(set) var promoDraft: String = ""
+    /// Why a code doesn't work (or the typed one couldn't be checked), under the field.
+    private(set) var promoMessage: String?
+    private(set) var promoChecking: Bool = false
+    /// The code being tried, until the server answers.
+    private var promoTyped: String?
+    /// Only the answer to the last question counts.
+    private var promoAsk: Int = 0
+
     // MARK: Payment state
 
     enum Phase: Equatable {
@@ -69,7 +91,7 @@ final class CheckoutModel {
     }
 
     private(set) var phase: Phase = .idle
-    /// Why the last Pay didn't go through (shown above the Pay pill).
+    /// Why the last Pay didn't go through (shown above the Pay slider).
     var placeError: String?
     /// A neutral note ("You left the payment page…", "Still waiting for…").
     var notice: String?
@@ -83,13 +105,18 @@ final class CheckoutModel {
     var needsSignIn: Bool = false
 
     private var idempotencyKey: String?
-    private var keySignature: Data?
+    private var keySignature: String?
     private var keyMethod: BagPaymentMethod?
     private var pollTask: Task<Void, Never>?
 
-    init(quotes: BagQuoteLoader? = nil) {
+    private let api: APIClient
+
+    init(quotes: BagQuoteLoader? = nil, api: APIClient = .shared) {
         self.quotes = quotes ?? BagQuoteLoader()
+        self.api = api
         self.country = BagMarkets.shipTo
+        self.takesPromos = CheckoutPromoSupport.isKnownThere
+        self.promoCodes = CheckoutPromoSupport.keptCodes
         if let draft = CheckoutDraft.load() {
             name = draft.name
             phone = draft.phone
@@ -242,15 +269,51 @@ final class CheckoutModel {
         return sum
     }
 
-    /// Items, delivery (0 until known: it's pass-through, outside the VAT base), the service fee
-    /// and VAT for the delivery country, priced like the server (src/lib/charges.ts).
-    var charges: ChargeBreakdown? {
-        guard let cart else { return nil }
-        return Charges.compute(itemsMinor: cart.subtotalMinor, deliveryMinor: shippingMinor ?? 0, currency: cart.currency, country: country, config: chargesConfig)
+    /// What the codes take off this cart, one entry per shop. Empty until they are priced for it.
+    var promos: [AppliedPromo] {
+        promoPricedFor == promoKey ? promoAnswer : []
     }
 
-    /// Items + delivery + service fee + VAT: the `expectedTotalMinor` Pay sends. Nil until
-    /// shipping is known for every brand.
+    /// There are codes, but not what they take off this cart: no answer yet, or none could be had.
+    /// The order isn't placed like this (website: `pending` in use-promo-codes.ts).
+    var promosPending: Bool {
+        !promoCodes.isEmpty && promoPricedFor != promoKey
+    }
+
+    /// The codes couldn't be priced: said under their rows, with Retry. Not when signed out: Pay asks
+    /// them to sign in.
+    var promosUnchecked: Bool {
+        guard promosPending, !promoChecking, let promoFailure else { return false }
+        return !promoFailure.isUnauthorized
+    }
+
+    /// A row per code under the subtotal; without an amount until it is priced for this cart.
+    var promoRows: [PromoCodes.Row] {
+        PromoCodes.rows(promoCodes, applied: promosPending ? nil : promos)
+    }
+
+    /// What the codes take off the pieces (0 without one).
+    var promoDiscountMinor: Int {
+        guard let cart else { return 0 }
+        return PromoCodes.discount(promos, subtotalMinor: cart.subtotalMinor)
+    }
+
+    /// The pieces after the codes: what the service fee is worked out on, as the server does.
+    var itemsMinor: Int {
+        guard let cart else { return 0 }
+        return cart.subtotalMinor - promoDiscountMinor
+    }
+
+    /// Items after any promo codes, delivery (0 until known: it's pass-through and never
+    /// discounted), the service fee on the items and any VAT, priced like the server
+    /// (src/lib/charges.ts).
+    var charges: ChargeBreakdown? {
+        guard let cart else { return nil }
+        return Charges.compute(itemsMinor: itemsMinor, deliveryMinor: shippingMinor ?? 0, currency: cart.currency, country: country, config: chargesConfig)
+    }
+
+    /// Items after codes + delivery + service fee (+ any VAT): the `expectedTotalMinor` Pay sends.
+    /// Nil until shipping is known for every brand.
     var totalMinor: Int? {
         guard shippingMinor != nil, let charges else { return nil }
         return charges.totalMinor
@@ -265,35 +328,64 @@ final class CheckoutModel {
     }
 
     /// Why Pay can't go yet because of shipping or the cart (the website's shippingBlock).
-    var shippingBlock: String? {
+    var shippingBlock: String? { shippingBlockReason?.message }
+
+    /// The same, as a reason: its full message (above the Pay slider after a try) and the short
+    /// line the locked slider carries.
+    var shippingBlockReason: CheckoutShippingBlock? {
         guard let cart else {
-            if quotes.error != nil { return "Couldn't calculate shipping. Retry to continue." }
-            return "Shipping is still being calculated."
+            return quotes.error != nil ? .quoteFailed : .calculating
         }
         if cart.lines.contains(where: { $0.isUnavailable }) {
-            return "Some pieces in your bag aren't available any more. Remove them to continue."
+            return .unavailablePieces
         }
         for g in cart.groups {
             let brand = brandName(for: g)
             switch courierState(for: g.brandId) {
             case .waitingForAddress:
-                return "\(brand) ships by courier, priced once your address is in."
+                return .courierNeedsAddress(brand: brand)
             case .loading:
-                return "Getting courier prices for \(brand)…"
+                return .courierLoading(brand: brand)
             case .failed:
-                return "Couldn't get courier prices for \(brand). Retry to continue."
+                return .courierFailed(brand: brand)
             case .notCourier, .ready:
                 break
             }
-            guard let q = quote(for: g.brandId) else { return "Shipping isn't ready for every brand yet." }
+            guard let q = quote(for: g.brandId) else { return .notReady }
             if q.unavailable || q.option(for: choiceKey(for: g.brandId)) == nil {
                 if q.courierAtCheckout {
-                    return "\(brand) ships by courier. \(q.reason ?? "Its courier price isn't ready yet.")"
+                    return .courierNotPriced(brand: brand, reason: q.reason)
                 }
-                return brandGapMessage(brand)
+                return .brandGap(brand: brand, message: brandGapMessage(brand))
             }
         }
         return nil
+    }
+
+    /// What the pay bar shows now (`PayBarState`, pure): the slider with the total, locked with
+    /// what's missing, working, or done.
+    var payBarState: PayBarState {
+        PayBarState.make(
+            phase: phase,
+            paymentsClosed: paymentsClosed,
+            optionsReady: optionsReady,
+            shippingBlock: shippingBlockReason,
+            totalMinor: totalMinor,
+            currency: cart?.currency ?? chargeCurrency,
+            missingFields: Set(localErrors.keys)
+        )
+    }
+
+    /// How far this page is filled in, as the website's steps (Docs/activity.md): each part counts
+    /// once everything before it is right, `review` when the slider can pay. Nil once it is paid.
+    var funnelStep: CheckoutFunnelStep? {
+        guard phase != .done else { return nil }
+        let missing = localErrors
+        if missing["name"] != nil || missing["phone"] != nil { return .contact }
+        if !missing.isEmpty { return .address }
+        if shippingBlockReason != nil { return .shipping }
+        if !optionsReady || paymentsClosed || totalMinor == nil { return .payment }
+        return .review
     }
 
     /// "Lagos Uniform doesn't ship to Nigeria. Remove its pieces to continue." (a brand's own gap inside the area).
@@ -416,7 +508,7 @@ final class CheckoutModel {
 
     func loadOptions() async {
         do {
-            let loaded = try await APIClient.shared.get("/api/checkout/options", as: BagCheckoutOptions.self)
+            let loaded = try await api.get("/api/checkout/options", as: BagCheckoutOptions.self)
             options = loaded
             BagCheckoutOptions.cached = loaded
             optionsFailed = false
@@ -436,6 +528,9 @@ final class CheckoutModel {
 
     func loadQuotes() async {
         await quotes.load(currency: chargeCurrency, to: country, city: quoteCity)
+        if !Task.isCancelled, let error = quotes.error {
+            Funnel.shared.checkout(.shippingQuoteFailed, detail: Funnel.detail(for: error))
+        }
     }
 
     // MARK: Live courier quotes
@@ -487,9 +582,15 @@ final class CheckoutModel {
 
     /// Identifies `courierRequest` (nil when there's none): the courier quotes count only for it.
     var courierKey: String? {
+        courierRequest.flatMap { CheckoutModel.signature($0) }
+    }
+
+    /// A request as text to compare: the same values always read the same. `JSONEncoder` promises no
+    /// key order unless it is asked to sort them.
+    nonisolated static func signature(_ body: some Encodable) -> String? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        guard let body = courierRequest, let data = try? encoder.encode(body) else { return nil }
+        guard let data = try? encoder.encode(body) else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -505,8 +606,10 @@ final class CheckoutModel {
         courierLoading = true
         courierError = nil
         defer { courierLoading = false }
+        let asked: TimeInterval = ProcessInfo.processInfo.systemUptime
         do {
-            let answer: BagShippingQuoteResponse = try await APIClient.shared.post("/api/shipping/quote", body: body, as: BagShippingQuoteResponse.self)
+            let answer: BagShippingQuoteResponse = try await api.post("/api/shipping/quote", body: body, as: BagShippingQuoteResponse.self)
+            reportSlowQuote(since: asked)
             var map: [String: BagGroupQuote] = [:]
             for g in answer.groups { map[g.brandId] = g }
             // The address or bag changed while this was in flight: a newer request follows.
@@ -521,35 +624,262 @@ final class CheckoutModel {
         } catch let e as APIError {
             if e.isCancelled { return }
             courierError = e
+            reportSlowQuote(since: asked)
+            Funnel.shared.checkout(.shippingQuoteFailed, detail: Funnel.detail(for: e))
         } catch {
             if error is CancellationError { return }
             courierError = APIError.network(error)
+            reportSlowQuote(since: asked)
+            Funnel.shared.checkout(.shippingQuoteFailed, detail: Funnel.detail(for: error))
         }
     }
 
+    /// Five seconds or more of waiting for the courier's price counts as slow.
+    private func reportSlowQuote(since asked: TimeInterval) {
+        guard let detail = Funnel.slowQuote(ProcessInfo.processInfo.systemUptime - asked) else { return }
+        Funnel.shared.checkout(.shippingQuoteSlow, detail: detail)
+    }
+
+    // MARK: Promo codes
+
+    /// Asks once whether the server takes promo codes; until it says so the line isn't shown.
+    func checkPromoSupport() async {
+        guard !takesPromos else { return }
+        let status: Int
+        do {
+            _ = try await api.data(.get, "/api/checkout/promo")
+            status = 200
+        } catch let e as APIError {
+            status = e.status
+        } catch {
+            return
+        }
+        promoSupportAnswered(status: status)
+    }
+
+    /// The answer to that question (`CheckoutPromoSupport.isThere`).
+    func promoSupportAnswered(status: Int) {
+        guard CheckoutPromoSupport.isThere(getStatus: status) == true else { return }
+        takesPromos = true
+        CheckoutPromoSupport.isKnownThere = true
+    }
+
+    /// "Add promo code" shows: a code works for one shop's pieces, so there is room for one per shop.
+    var canAddPromo: Bool {
+        guard takesPromos, let cart else { return false }
+        let used = promosPending ? promoCodes.count : promos.count
+        return used < min(PromoCodes.maxPerCheckout, max(1, cart.groups.count))
+    }
+
+    func openPromo() {
+        promoOpen = true
+        promoMessage = nil
+    }
+
+    func typePromo(_ text: String) {
+        guard text != promoDraft else { return }
+        promoDraft = text
+        promoMessage = nil
+    }
+
+    /// What the codes are priced for: another currency, piece or quantity asks again.
+    var promoKey: String {
+        guard let cart else { return "" }
+        let lines = cart.lines.map { "\($0.variantId):\($0.lineMinor)" }.joined(separator: ",")
+        return "\(cart.currency)|\(lines)"
+    }
+
+    /// Apply: tries the typed code together with the ones already on.
+    func applyPromo() async {
+        let code = PromoCodes.clean(promoDraft)
+        guard !isBusy, !code.isEmpty else { return }
+        await tryPromo(code)
+    }
+
+    private func tryPromo(_ code: String) async {
+        if promos.contains(where: { $0.code == code }) {
+            closePromo()
+            return
+        }
+        guard PromoCodes.isCode(code) else {
+            promoMessage = PromoCodes.unknownCode
+            return
+        }
+        guard promoCodes.count < PromoCodes.maxPerCheckout else {
+            promoMessage = PromoCodes.tooMany
+            return
+        }
+        promoTyped = code
+        await askPromos()
+    }
+
+    /// The codes again: the cart changed, or the person is about to pay.
+    func recheckPromos() async {
+        guard !promoCodes.isEmpty || promoTyped != nil else { return }
+        await askPromos()
+    }
+
+    func removePromo(_ code: String) {
+        guard !isBusy else { return }
+        // An answer still on its way would put it back.
+        promoAsk += 1
+        promoChecking = false
+        promoTyped = nil
+        promoFailure = nil
+        keepPromos(promoCodes.filter { $0 != code })
+        promoAnswer.removeAll { $0.code == code }
+        promoMessage = nil
+        // The answer let go above may have been about the ones that stay.
+        if promosPending { Task { @MainActor in await self.recheckPromos() } }
+    }
+
+    private func askPromos() async {
+        guard let cart else { return }
+        var codes = promoCodes
+        if let typed = promoTyped, !codes.contains(typed) { codes.append(typed) }
+        let key = promoKey
+        promoAsk += 1
+        let ask = promoAsk
+        promoChecking = true
+        promoFailure = nil
+        defer { if ask == promoAsk { promoChecking = false } }
+        do {
+            let body = CheckoutPromoBody(currency: cart.currency, codes: codes)
+            let answer: CheckoutPromoAnswer = try await api.post("/api/checkout/promo", body: body, as: CheckoutPromoAnswer.self)
+            guard ask == promoAsk else { return }
+            takePromos(answer, for: key)
+        } catch let e as APIError {
+            guard ask == promoAsk, !e.isCancelled else { return }
+            promosFailed(e)
+        } catch {
+            guard ask == promoAsk, !(error is CancellationError) else { return }
+            promosFailed(APIError.network(error))
+        }
+    }
+
+    /// The server's answer about the bag `key` stands for (`promoKey`; left out: the one shown): the
+    /// codes that work stay on; one that doesn't goes back into the field with the reason under it. A
+    /// typed code that beat another of the same shop just takes its place: nothing to explain.
+    func takePromos(_ answer: CheckoutPromoAnswer, for key: String? = nil) {
+        let typed = promoTyped
+        promoTyped = nil
+        promoFailure = nil
+        promoAnswer = answer.applied
+        promoPricedFor = key ?? promoKey
+        keepPromos(answer.applied.map { $0.code })
+        if let typed, answer.applied.contains(where: { $0.code == typed }) {
+            closePromo()
+        } else if let refused = answer.refused.first(where: { $0.code == typed }) ?? answer.refused.first {
+            let draft = PromoCodes.clean(promoDraft)
+            let holdsIt = draft.isEmpty || draft == refused.code
+            if holdsIt {
+                promoOpen = true
+                promoDraft = refused.code
+            }
+            // They are typing another code: theirs stays, and the message says which one it means.
+            promoMessage = answer.refusedMessage(naming: !holdsIt)
+        } else if typed != nil {
+            promoMessage = PromoCodes.unknownCode
+        } else if !promoOpen {
+            promoMessage = nil
+        }
+    }
+
+    /// The codes couldn't be checked. What was on stays on: priced for this bag, the server checks it
+    /// again when the order is placed; not priced yet, Pay asks again first (`promosPending`). A
+    /// server without the call: the line goes, and any code with it.
+    func promosFailed(_ e: APIError) {
+        let wasTyped = promoTyped != nil
+        promoTyped = nil
+        promoFailure = e
+        if CheckoutPromoSupport.isMissing(postStatus: e.status) {
+            takesPromos = false
+            CheckoutPromoSupport.isKnownThere = false
+            keepPromos([])
+            promoAnswer = []
+            closePromo()
+            return
+        }
+        if e.isUnauthorized {
+            // Asked in the background, it says nothing: Pay asks them to sign in.
+            if wasTyped { needsSignIn = true }
+            return
+        }
+        if wasTyped { promoMessage = e.message }
+    }
+
+    private func closePromo() {
+        promoOpen = false
+        promoDraft = ""
+        promoMessage = nil
+    }
+
+    /// Each once and in a fixed order: they are part of what the attempt key stands for.
+    private func keepPromos(_ codes: [String]) {
+        promoCodes = Set(codes).sorted()
+        CheckoutPromoSupport.keptCodes = promoCodes
+    }
+
+    /// Asks about the codes once more before Pay, with `typed` when one was left in the field. Nil:
+    /// the order can go ahead, at the total the shopper slid for. Else what to say instead.
+    private func promoProblem(typed: String, total: Int) async -> String? {
+        let before = promoCodes
+        let wasPending = promosPending
+        if typed.isEmpty { await recheckPromos() } else { await tryPromo(typed) }
+        if !typed.isEmpty, let message = promoMessage { return message }
+        if promosPending || promoTyped != nil {
+            if promoChecking { return PromoCodes.checking }
+            if promoFailure?.isUnauthorized == true {
+                if typed.isEmpty { needsSignIn = true }
+                return CheckoutModel.signInAgain
+            }
+            return PromoCodes.unchecked
+        }
+        let lost = before.contains { !promoCodes.contains($0) }
+        let reason = lost ? promoMessage : nil
+        // One that had no price yet and doesn't work leaves the total as it was: it is still said first.
+        if totalMinor == total && !(wasPending && reason != nil) { return nil }
+        return reason ?? "Your total changed. Check it, then slide to pay."
+    }
+
     // MARK: Pay
+
+    /// Pay's checks, in order: what to show when a payment can't start yet, or nil.
+    private var payProblem: String? {
+        if !localErrors.isEmpty { return "Check the highlighted details." }
+        if paymentsClosed { return BagCheckoutOptions.offMessage }
+        guard optionsReady else { return "Still loading payment options. Try again in a moment." }
+        if let block = shippingBlock { return block }
+        guard cart != nil, totalMinor != nil else { return "Shipping isn't ready for every brand yet." }
+        return nil
+    }
+
+    /// The locked Pay slider was tapped: run Pay's checks without starting a payment. Every field's
+    /// error shows from now on and the message is the one Pay would show.
+    func revealPayProblems() {
+        guard !isBusy else { return }
+        notice = nil
+        attempted = true
+        placeError = payProblem
+    }
+
+    /// The part of the page holding the first thing to fix (after `revealPayProblems()`), or nil.
+    var firstPayProblemPart: CheckoutPart? {
+        let errors = localErrors
+        if errors["name"] != nil || errors["phone"] != nil { return .contact }
+        if !errors.isEmpty { return .address }
+        if shippingBlockReason != nil { return .shipping }
+        return nil
+    }
 
     func pay() async {
         guard !isBusy else { return }
         placeError = nil
         notice = nil
-        pendingCheckoutId = nil
         attempted = true
         serverFieldErrors = [:]
-        if !localErrors.isEmpty {
-            placeError = "Check the highlighted details."
-            return
-        }
-        if paymentsClosed {
-            placeError = BagCheckoutOptions.offMessage
-            return
-        }
-        guard optionsReady else {
-            placeError = "Still loading payment options. Try again in a moment."
-            return
-        }
-        if let block = shippingBlock {
-            placeError = block
+        if let problem = payProblem {
+            placeError = problem
             return
         }
         guard let cart, let total = totalMinor else {
@@ -559,21 +889,29 @@ final class CheckoutModel {
         CheckoutDraft(name: name, phone: phone, line1: line1, line2: line2, city: city, region: region, postcode: postcode, country: country).save()
         BagMarkets.shipToCity = city
 
-        let shipTo = makeShipTo()
-        var shipping: [BagStartCheckoutBody.Choice] = []
-        for g in cart.groups {
-            guard let o = option(for: g.brandId) else { continue }
-            shipping.append(BagStartCheckoutBody.Choice(brandId: g.brandId, option: o))
+        let chosen = effectiveMethod
+        var body = startBody(cart)
+        // A code left in the field without Apply is tried now, and the ones that are on are checked
+        // once more: a total that isn't the one on the slider is never charged, it shows first. Not for
+        // a retry of the same checkout. It has its codes already, and if it was paid meanwhile the
+        // server has emptied the cart and would refuse them.
+        let typed = promoOpen && promoMessage == nil ? PromoCodes.clean(promoDraft) : ""
+        if !typed.isEmpty || promosPending || (!promoCodes.isEmpty && isNewAttempt(body, chosen)) {
+            phase = .starting
+            let problem = await promoProblem(typed: typed, total: total)
+            phase = .idle
+            if let problem {
+                placeError = problem
+                return
+            }
+            body = startBody(self.cart ?? cart)
         }
-        var body = BagStartCheckoutBody(idempotencyKey: "", currency: chargeCurrency, shipTo: shipTo, shipping: shipping, expectedTotalMinor: nil, paymentMethod: nil)
 
         // One key per attempt: the same details (and method) reuse it, so a retry returns the same
         // checkout; anything else that changed gets a fresh key (the server would refuse the old one).
-        let signature = try? JSONEncoder().encode(body)
-        let chosen = effectiveMethod
-        if idempotencyKey == nil || signature != keySignature || keyMethod != chosen {
+        if isNewAttempt(body, chosen) {
             idempotencyKey = UUID().uuidString.lowercased()
-            keySignature = signature
+            keySignature = CheckoutModel.signature(body)
             keyMethod = chosen
         }
         body.idempotencyKey = idempotencyKey ?? UUID().uuidString.lowercased()
@@ -582,21 +920,40 @@ final class CheckoutModel {
 
         phase = .starting
         do {
-            let checkout: BagCheckout = try await APIClient.shared.post("/api/checkout", body: body, as: BagCheckout.self)
+            let checkout: BagCheckout = try await api.post("/api/checkout", body: body, as: BagCheckout.self)
             handleStarted(checkout)
         } catch let e as APIError {
             phase = .idle
             handleStartError(e)
         } catch {
             phase = .idle
+            Funnel.shared.checkout(.placeOrderFailed, detail: Funnel.detail(for: error))
             placeError = "Your order wasn't placed. Nothing was charged. Try again."
         }
     }
 
+    /// POST /api/checkout's body, without the key, the total and the method (they don't make it
+    /// another checkout by themselves).
+    private func startBody(_ cart: Cart) -> BagStartCheckoutBody {
+        var shipping: [BagStartCheckoutBody.Choice] = []
+        for g in cart.groups {
+            guard let o = option(for: g.brandId) else { continue }
+            shipping.append(BagStartCheckoutBody.Choice(brandId: g.brandId, option: o))
+        }
+        return BagStartCheckoutBody(idempotencyKey: "", currency: chargeCurrency, shipTo: makeShipTo(), shipping: shipping, expectedTotalMinor: nil, paymentMethod: nil, promoCodes: promoCodes.isEmpty ? nil : promoCodes)
+    }
+
+    private func isNewAttempt(_ body: BagStartCheckoutBody, _ method: BagPaymentMethod) -> Bool {
+        idempotencyKey == nil || CheckoutModel.signature(body) != keySignature || keyMethod != method
+    }
+
+    private static let signInAgain = "Sign in again to continue with your order."
+
     private func handleStartError(_ e: APIError) {
         if e.isCancelled { return }
+        Funnel.shared.checkout(.placeOrderFailed, detail: Funnel.detail(for: e))
         if e.isUnauthorized {
-            placeError = "Sign in again to continue with your order."
+            placeError = CheckoutModel.signInAgain
             needsSignIn = true
             return
         }
@@ -630,31 +987,22 @@ final class CheckoutModel {
         }
     }
 
-    /// The cart's quotes, then the courier's for the address (after a "prices changed" answer).
+    /// The cart's quotes, then the courier's for the address, then the promo codes (after a "prices
+    /// changed" or "This code has ended." answer).
     func reloadAllQuotes() async {
         await loadQuotes()
         await loadCourierQuotes()
+        await recheckPromos()
     }
 
     private func handleStarted(_ checkout: BagCheckout) {
+        // An earlier checkout's status stays on offer until the server answers about this one.
+        pendingCheckoutId = nil
         if checkout.isSettled {
             finish(checkout.id)
             return
         }
-        switch checkout.status {
-        case "failed":
-            phase = .idle
-            idempotencyKey = nil
-            placeError = checkout.failureReason ?? "The payment didn't go through. Nothing was charged. Try again."
-            return
-        case "expired":
-            phase = .idle
-            idempotencyKey = nil
-            placeError = "This checkout expired before payment. Nothing was charged. Place your order again."
-            return
-        default:
-            break
-        }
+        if endedUnpaid(checkout) { return }
         if let url = checkout.paymentURL {
             phase = .paying
             paymentPage = BagPaymentPage(checkoutId: checkout.id, url: url)
@@ -668,7 +1016,31 @@ final class CheckoutModel {
             return
         }
         phase = .idle
+        Funnel.shared.checkout(.placeOrderFailed, detail: "no_payment_page")
         placeError = checkout.payment?.message ?? "We couldn't reach the payment provider. Nothing was charged. Try again."
+    }
+
+    /// Whether the checkout is over without a payment, from the first answer or while the payment page
+    /// is open: says so and reports it. A new Pay starts a new checkout.
+    private func endedUnpaid(_ checkout: BagCheckout) -> Bool {
+        guard let code = CheckoutModel.unpaidCode(checkout.status) else { return false }
+        paymentPage = nil
+        phase = .idle
+        idempotencyKey = nil
+        Funnel.shared.checkout(.placeOrderFailed, detail: code)
+        placeError = checkout.status == "expired"
+            ? "This checkout expired before payment. Nothing was charged. Place your order again."
+            : (checkout.failureReason ?? "The payment didn't go through. Nothing was charged. Try again.")
+        return true
+    }
+
+    /// The funnel's code for a checkout that ended without a payment, or nil for any other status.
+    nonisolated static func unpaidCode(_ status: String) -> String? {
+        switch status {
+        case "failed": return "payment_failed"
+        case "expired": return "checkout_expired"
+        default: return nil
+        }
     }
 
     /// The shopper tapped Done on the payment page.
@@ -707,18 +1079,10 @@ final class CheckoutModel {
                     finish(checkout.id)
                     return
                 }
-                if checkout.status == "failed" || checkout.status == "expired" {
-                    paymentPage = nil
-                    phase = .idle
-                    idempotencyKey = nil
-                    placeError = checkout.status == "expired"
-                        ? "This checkout expired before payment. Nothing was charged. Place your order again."
-                        : (checkout.failureReason ?? "The payment didn't go through. Nothing was charged. Try again.")
-                    return
-                }
+                if endedUnpaid(checkout) { return }
                 if !whilePaying, checkout.payment?.providerStatus == "abandoned" {
                     phase = .idle
-                    notice = "You left the payment page before paying. Nothing was charged. Tap Pay to go back to it."
+                    notice = "You left the payment page before paying. Nothing was charged. Slide to pay to go back to it."
                     return
                 }
             }
@@ -735,9 +1099,9 @@ final class CheckoutModel {
     private func fetch(_ checkoutId: String, verify: Bool) async throws -> BagCheckout {
         let path = "/api/checkout/\(checkoutId)"
         if verify {
-            return try await APIClient.shared.post(path + "/verify", as: BagCheckout.self)
+            return try await api.post(path + "/verify", as: BagCheckout.self)
         }
-        return try await APIClient.shared.get(path, as: BagCheckout.self)
+        return try await api.get(path, as: BagCheckout.self)
     }
 
     private func finish(_ checkoutId: String) {
@@ -745,6 +1109,8 @@ final class CheckoutModel {
         pollTask = nil
         idempotencyKey = nil
         phase = .done
+        CheckoutPromoSupport.keptCodes = []
+        Funnel.shared.checkoutFinished()
         completedCheckoutId = checkoutId
     }
 
@@ -752,6 +1118,55 @@ final class CheckoutModel {
         pollTask?.cancel()
         pollTask = nil
     }
+}
+
+/// Why Pay can't go yet because of shipping or the cart (`CheckoutModel.shippingBlockReason`).
+enum CheckoutShippingBlock: Equatable, Sendable {
+    case calculating
+    case quoteFailed
+    case unavailablePieces
+    case courierNeedsAddress(brand: String)
+    case courierLoading(brand: String)
+    case courierFailed(brand: String)
+    case notReady
+    case courierNotPriced(brand: String, reason: String?)
+    case brandGap(brand: String, message: String)
+
+    /// The full message Pay shows (unchanged wording).
+    var message: String {
+        switch self {
+        case .calculating: return "Shipping is still being calculated."
+        case .quoteFailed: return "Couldn't calculate shipping. Retry to continue."
+        case .unavailablePieces: return "Some pieces in your bag aren't available any more. Remove them to continue."
+        case .courierNeedsAddress(let brand): return "\(brand) ships by courier, priced once your address is in."
+        case .courierLoading(let brand): return "Getting courier prices for \(brand)…"
+        case .courierFailed(let brand): return "Couldn't get courier prices for \(brand). Retry to continue."
+        case .notReady: return "Shipping isn't ready for every brand yet."
+        case .courierNotPriced(let brand, let reason): return "\(brand) ships by courier. \(reason ?? "Its courier price isn't ready yet.")"
+        case .brandGap(_, let message): return message
+        }
+    }
+
+    /// The short line on the locked Pay slider (`courierNeedsAddress`: `PayBarState.lockMessage`
+    /// names the part of the details still missing).
+    var lockLabel: String {
+        switch self {
+        case .calculating, .courierLoading: return "Getting delivery prices…"
+        case .quoteFailed, .courierFailed: return "Couldn't get delivery prices"
+        case .unavailablePieces: return "Remove unavailable pieces to pay"
+        case .courierNeedsAddress: return "Add your delivery address to see the total"
+        case .notReady, .courierNotPriced: return "Delivery isn't priced yet"
+        case .brandGap(let brand, _): return "\(brand) doesn't ship here"
+        }
+    }
+}
+
+/// A part of the checkout page (scroll targets: the first problem, the pay bar's "Change").
+enum CheckoutPart: Hashable, Sendable {
+    case contact
+    case address
+    case shipping
+    case payment
 }
 
 /// The delivery details, kept on the device so the next checkout starts filled in.

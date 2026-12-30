@@ -26,7 +26,7 @@ type name and init exactly** (Router's `RouteView` calls them). Add more files f
 | tab root Search, `.search(query:)` | `SearchView(query: String)` (tab root passes `""`) | Features/Search/SearchView.swift |
 | `.brandsDirectory` | `BrandsDirectoryView()` | Features/Brands/BrandsDirectoryView.swift |
 | `.brand(handle:)` | `BrandProfileView(handle: String)` | Features/Brands/BrandProfileView.swift |
-| `.product(slug:)` | `ProductDetailView(slug: String)` | Features/Product/ProductDetailView.swift |
+| `.product(slug:from:)` | `ProductDetailView(slug: String, source: ActivitySource?)` | Features/Product/ProductDetailView.swift |
 | tab root Bag, `.bag` | `BagView()` | Features/Bag/BagView.swift |
 | `.checkout` | `CheckoutView()` | Features/Bag/CheckoutView.swift |
 | `.orderConfirmation(checkoutId:)` | `OrderConfirmationView(checkoutId: String)` | Features/Orders/OrderConfirmationView.swift |
@@ -64,7 +64,7 @@ Live Activity has no route; its folders (`Yard/Features/LiveActivity/`, `YardLiv
 @Environment(Router.self) private var router
 
 router.push(.brand(handle: "acme"))          // onto the current tab's stack
-NavigationLink(value: Route.product(slug: p.slug)) { ProductTile(product: p) }
+NavigationLink(value: Route.product(slug: p.slug, from: .shop)) { ProductTile(product: p) }   // `from:` where a source fits, see activity.md
 router.pop()                                  // or @Environment(\.dismiss)
 router.popToRoot()                            // current tab
 router.select(.bag)                           // switch tab (re-selecting pops to root)
@@ -88,6 +88,12 @@ Route(path: "/drops/abc")                     // site path (e.g. storefront anno
   `SignInView` should `await session.didSignIn()` then `router.dismissSheet()` (if presented) on success;
   the root reloads cart, follows and saved automatically when the shopper id changes.
 
+- A shopper screen that shows product tiles says where it is with `.activityScreen(.shop)`: its cards then
+  count as seen. Its list leaves out pieces marked "Not for me" with `PersonalPicks.shared.visible(_:loadedAt:)`
+  (activity.md). Never in Studio or Admin.
+- Every route has a `sitePath`, the website's page for that screen, and a loading state is drawn with `Skeleton`:
+  that is how the app knows by itself how well each screen works (quality.md).
+
 ## Environment objects (all `@Observable @MainActor`, injected at the root)
 
 ```swift
@@ -104,10 +110,29 @@ function (not just `body`), mark the view struct `@MainActor`. Spawn work with
 `Task { @MainActor in … }`. View models: `@Observable @MainActor final class`, held in `@State`.
 
 ### SessionStore (`Core/Stores/SessionStore.swift`)
-- `shopper: Shopper?`, `session: Session?`, `isSignedIn: Bool`, `isLoading`, `hasLoaded`, `lastError: APIError?`
-- `func refresh() async` — GET /api/session (root calls on launch and when the app becomes active)
+- `shopper: Shopper?`, `session: Session?`, `isSignedIn: Bool`, `isLoading`, `hasLoaded`, `lastError: APIError?`,
+  `isConfirmedSignedOut` (the server answered and nobody is signed in), `isRetrying`
+- `func refresh() async` — GET /api/session (root calls on launch and when the app becomes active).
+  Only a 2xx that carries `shopper` says who is signed in (`shopper: null` = signed out). A failed
+  read (timeout, offline, 5xx, a proxy's 502, an empty or unreadable body) keeps the previous
+  answer; with none yet (a cold launch while the server restarts) `hasLoaded` stays false
+  ("connecting": skeletons, never the sign-in card) and it tries again after 1, 2, 4, 8 and 15 s
+  (`SessionRetry`, pure, tests `YardTests/SessionRefreshTests.swift`). It stops on an answer, a
+  sign-in or sign-out, or after the last try (then `hasLoaded` = true, as before). A read sent
+  before a sign-in or sign-out (a retry, a foreground refresh) is dropped when it answers late, so
+  it can't undo the newer state. Open sign-in by itself only on `isConfirmedSignedOut` (Checkout
+  does); the bag's Checkout button opens sign-in only once `hasLoaded` (while connecting it goes
+  to checkout's skeleton).
+- Launch order (`RootView`): the session first; the bag, follows and saved load in a
+  `.task(id:)` keyed on `hasLoaded ? (shopper?.id ?? "signed-out") : "pending"` (no request while
+  pending), so a bag request is never cancelled by the session answer arriving (a cancelled
+  request that carried the server's cookie renewal used to sign the shopper out 15 s later). It
+  still reloads on every sign-in and sign-out.
 - `func didSignIn() async` — call after a successful sign-in/up
-- `func signOut() async` — POST /api/auth/sign-out?actor=shopper; never throws
+- `func signOut() async` — POST /api/auth/sign-out?actor=shopper; never throws. Drops the activity still waiting and
+  the pieces hidden in this run (`PersonalPicks.signingOut()`, then `signedOut()`)
+- Every 2xx answer goes to `PersonalPicks.sessionAnswered(shopperId:)`: whether activity may be sent, and For you
+  starts over when it is someone else (activity.md). `init(…, picks:)` for tests
 - `static func preview(signedIn: Bool = true) -> SessionStore`
 
 ### CartStore (`Core/Stores/CartStore.swift`)
@@ -206,6 +231,7 @@ Never write a raw colour. Text on acid = `onAcid`. Fonts: `Font.yardDisplay(_ si
 `Radius.card (20), image (16), small (12), sheet (28)`; `.clipShape(.yardCard)`, `.clipShape(.yardImage)`;
 `Motion.spring, snappy, fade`. `AppearancePreference` (`.system/.light/.dark`, `storageKey = "appearance"`, `title`, `systemImage`)
 — AppearanceView writes `@AppStorage(AppearancePreference.storageKey) var appearance = "system"`; YardApp applies it.
+Shared pieces that appear on a brand's page (ProductTile, PriceText, Tag, YardButton, SegmentedPill, Card, EmptyState, Skeleton, SectionHeader, RemoteImage, glass, top chrome) read `@Environment(\.yard)` instead: the same tokens, `Color.yard` by default, a shop's own colours inside `.shopColours(ShopTheme(palette))` (see brands.md). Do the same in a new piece that a brand page will use.
 Root tint is `Color.yard.ink`; give toggles `.tint(Color.yard.acid)` if you want acid.
 
 Components (init signatures):
@@ -231,6 +257,7 @@ Components (init signatures):
 - `.yardSheet(detents: [.medium, .large], showsGrabber: true)` on sheet content; `YardSheetHeader(_ title:, subtitle:, onClose:)`
 - `Card(padding: 16, background: Color.yard.surface) { … }`, `.yardCard(background:radius:)`, `.yardScreenBackground()`
 - `SettingsRow(_ title:, systemImage:, value: String? = nil, tint: Color = ink, showsChevron: true)` and with a trailing accessory `SettingsRow(…) { Toggle(…) }`
+- **Icons in Studio and Admin**: `YardIconView(_ icon: YardIcon, size: 20, scalesWithText: false)` in the foreground style (`DesignSystem/YardIcon.swift`, written by `scripts/app-icons`: add a name to its `icons.json` and run it, never edit the file). `YardButton`, `Chip`, `Tag`, `GlassIconButton`, `SettingsRow` and `EmptyState` take `icon: YardIcon` in place of `systemImage:`. No SF Symbols on those screens; the shopper app keeps them. The icon is decorative: label the control around it.
 - `YardLogo(color: Color.yard.acid)` (aspect-fit; set `.frame(height:)`), `YardLogoShape()`, `SVGPathParser.parse(_:) -> Path`
 - `TabPillScrollSensor()` (see Navigation)
 - `FeaturePlaceholder(_ title:)` — placeholders only

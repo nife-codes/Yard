@@ -9,16 +9,27 @@ import SwiftUI
 struct EmptyState: View {
     let title: String
     var message: String? = nil
-    var systemImage: String = "sparkles"
+    var glyph: YardGlyph = .symbol("sparkles")
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+
+    @Environment(\.yardIconSet) private var iconSet
+    @Environment(\.yard) private var yard
+
+    /// The icon of `EmptyState.error(…)`.
+    private static let errorGlyph: YardGlyph = .symbol("wifi.exclamationmark")
 
     init(title: String, message: String? = nil, systemImage: String = "sparkles", actionTitle: String? = nil, action: (() -> Void)? = nil) {
         self.title = title
         self.message = message
-        self.systemImage = systemImage
+        self.glyph = .symbol(systemImage)
         self.actionTitle = actionTitle
         self.action = action
+    }
+
+    init(title: String, message: String? = nil, icon: YardIcon, actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        self.init(title: title, message: message, actionTitle: actionTitle, action: action)
+        glyph = .icon(icon)
     }
 
     var body: some View {
@@ -26,22 +37,27 @@ struct EmptyState: View {
             Label {
                 Text(title)
                     .font(.yardTitle)
-                    .foregroundStyle(Color.yard.ink)
+                    .foregroundStyle(yard.ink)
             } icon: {
-                Image(systemName: systemImage)
-                    .foregroundStyle(Color.yard.ink3)
+                YardGlyphView(glyph: shownGlyph, size: 48)
+                    .foregroundStyle(yard.ink3)
             }
         } description: {
             if let message {
                 Text(message)
                     .font(.yardCallout)
-                    .foregroundStyle(Color.yard.ink2)
+                    .foregroundStyle(yard.ink2)
             }
         } actions: {
             if let actionTitle, let action {
                 YardButton(actionTitle, style: .secondary, size: .medium, fullWidth: false, action: action)
             }
         }
+    }
+
+    /// The error icon follows the side of the app it shows on.
+    private var shownGlyph: YardGlyph {
+        iconSet == .yard && glyph == EmptyState.errorGlyph ? .icon(.wifiSlashBold) : glyph
     }
 
     /// An error with a retry button. `retry` runs in a Task.

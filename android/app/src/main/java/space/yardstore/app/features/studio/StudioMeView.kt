@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,19 +26,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.IosShare
-import androidx.compose.material.icons.outlined.LocalShipping
-import androidx.compose.material.icons.outlined.LocationOn
-import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.OpenInNew
-import androidx.compose.material.icons.outlined.ShoppingBag
-import androidx.compose.material.icons.outlined.Storefront
-import androidx.compose.material.icons.outlined.SupportAgent
-import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -54,6 +42,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -73,6 +62,7 @@ import space.yardstore.app.core.stores.LocalSessionStore
 import space.yardstore.app.designsystem.Spacing
 import space.yardstore.app.designsystem.YardDisplayText
 import space.yardstore.app.designsystem.YardFonts
+import space.yardstore.app.designsystem.YardIcons
 import space.yardstore.app.designsystem.YardShapes
 import space.yardstore.app.designsystem.monospacedDigits
 import space.yardstore.app.designsystem.rememberYardHaptics
@@ -86,20 +76,25 @@ import space.yardstore.app.designsystem.components.YardSwitch
 import space.yardstore.app.designsystem.components.YardTopBar
 import space.yardstore.app.designsystem.components.pressableClick
 import space.yardstore.app.designsystem.yard
+import space.yardstore.app.features.feedback.FeedbackAvailability
+import space.yardstore.app.features.feedback.SendFeedbackSheet
 import space.yardstore.app.features.inbox.InboxMessage
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 
-class StudioMeModel(private val store: StudioStore?, previewPayouts: StudioPayouts? = null, previewUnread: Int = 0, previewSettings: StudioPushChoices? = null) : ViewModel() {
+class StudioMeModel(private val store: StudioStore?, previewPayouts: StudioPayouts? = null, previewUnread: Int = 0, previewSettings: StudioNotificationSettings? = null, previewPromoCodes: Boolean? = null) : ViewModel() {
     var payouts by mutableStateOf(previewPayouts)
         private set
     var payoutsHidden by mutableStateOf(false)
         private set
     var unread by mutableStateOf(previewUnread)
         private set
-    var push by mutableStateOf(previewSettings)
+    var settings by mutableStateOf(previewSettings)
         private set
     var testing by mutableStateOf(false)
+        private set
+    /** Whether the server has promo codes: null until it has said so (an older one answers 404). */
+    var hasPromoCodes by mutableStateOf(previewPromoCodes)
         private set
     /** The courier pickup address's state, for the Shipping group's status. */
     var courier by mutableStateOf<StudioCourierSettings?>(null)
@@ -112,6 +107,21 @@ class StudioMeModel(private val store: StudioStore?, previewPayouts: StudioPayou
             courier = store.courierSettings()
         } catch (e: CancellationException) {
             throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Asks once; a failure that says nothing about it (offline) is asked again next time. */
+    private suspend fun loadPromoCodes() {
+        val store = store ?: return
+        if (hasPromoCodes != null) return
+        try {
+            store.promoCodes()
+            hasPromoCodes = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: APIError) {
+            if (e.isNotFound) hasPromoCodes = false
         } catch (_: Exception) {
         }
     }
@@ -134,8 +144,9 @@ class StudioMeModel(private val store: StudioStore?, previewPayouts: StudioPayou
             payoutsHidden = true
         }
         if (store.can("inbox.read")) runCatching { unread = store.inboxUnread() }
-        runCatching { push = store.notificationSettings().push }
+        runCatching { settings = store.notificationSettings() }
         loadCourier()
+        loadPromoCodes()
     }
 
     /** Only the payouts (after the payout account changed in the app). */
@@ -165,17 +176,17 @@ class StudioMeModel(private val store: StudioStore?, previewPayouts: StudioPayou
         reloadPayouts()
     }
 
-    suspend fun set(choices: StudioPushChoices): String? {
+    suspend fun set(choices: StudioNotificationSettings): String? {
         val store = store ?: return null
-        val before = push
-        push = choices
+        val before = settings
+        settings = choices
         return try {
-            push = store.saveNotificationSettings(choices).push
+            settings = store.saveNotificationSettings(choices)
             null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            push = before
+            settings = before
             APIError.messageFor(if (e is APIError) e else APIError.network(e))
         }
     }
@@ -235,6 +246,8 @@ internal fun StudioMeScreen(model: StudioMeModel) {
     val brand = studio.activeBrand
     val dark = Color.yard.isDark
     var signingOut by remember { mutableStateOf(false) }
+    var showsFeedback by remember { mutableStateOf(false) }
+    if (showsFeedback) SendFeedbackSheet(asBrand = true, onDismiss = { showsFeedback = false })
 
     Column(
         Modifier
@@ -265,44 +278,57 @@ internal fun StudioMeScreen(model: StudioMeModel) {
         }
 
         StudioGroup("Shipping") {
-            StudioRow("Shipping & delivery", "Handling time, zones and rates", Icons.Outlined.LocalShipping) { nav.push(StudioRoute.Shipping) }
+            StudioRow("Shipping & delivery", "Handling time, zones and rates", YardIcons.Truck) { nav.push(StudioRoute.Shipping) }
             StudioRow(
                 "Courier pickup",
                 model.courier?.let { "${CourierPickupRules.statusLabel(it)} · where couriers collect" } ?: "Where couriers collect your parcels",
-                Icons.Outlined.LocationOn,
+                YardIcons.MapPin,
             ) { nav.push(StudioRoute.CourierPickup) }
         }
 
         StudioGroup("Messages") {
-            if (studio.can("inbox.read")) StudioRow("Inbox", if (model.unread > 0) "${model.unread} unread" else "Customer messages", Icons.Outlined.ChatBubbleOutline, count = model.unread) { nav.push(StudioRoute.Inbox) }
-            StudioRow("Yard Support", "Questions about Studio, payouts or your shop", Icons.Outlined.SupportAgent) { nav.push(StudioRoute.Support) }
+            if (studio.can("inbox.read")) StudioRow("Inbox", if (model.unread > 0) "${model.unread} unread" else "Customer messages", YardIcons.ChatCircleDots, count = model.unread) { nav.push(StudioRoute.Inbox) }
+            StudioRow("Yard Support", "Questions about Studio, payouts or your shop", YardIcons.Lifebuoy) { nav.push(StudioRoute.Support) }
+            if (FeedbackAvailability.isAvailable) {
+                StudioRow("Send feedback", "An idea, a problem or some praise", YardIcons.ChatText) { showsFeedback = true }
+            }
         }
 
         StudioGroup("Your shop") {
             val handle = brand?.handle.orEmpty()
-            StudioRow("View shop", "yardstore.space/brands/$handle", Icons.Outlined.OpenInNew) { WebPages.open(context, Config.webUrl("/brands/$handle"), darkTheme = dark) }
-            StudioRow("Share shop", null, Icons.Outlined.IosShare) { shareShop(context, handle, brand?.name.orEmpty()) }
-            if (studio.studioBrands.size > 1) StudioRow("Switch brand", "${studio.studioBrands.size} brands", Icons.Outlined.SwapHoriz) { studio.showsBrandPicker = true }
+            StudioRow("View shop", "yardstore.space/brands/$handle", YardIcons.ArrowSquareOut) { WebPages.open(context, Config.webUrl("/brands/$handle"), darkTheme = dark) }
+            // Only for members who may publish the shop (unknown until the profile has loaded).
+            if (studio.profile?.can("content.publish") == true) {
+                StudioRow("Shop colours", "The page and buttons shoppers see", YardIcons.Palette) { nav.push(StudioRoute.ShopColours) }
+            }
+            if (model.hasPromoCodes == true) {
+                StudioRow("Promo codes", "Discounts shoppers type at checkout", YardIcons.Tag) { nav.push(StudioRoute.PromoCodes) }
+            }
+            StudioRow("Share shop", null, YardIcons.Export) { shareShop(context, handle, brand?.name.orEmpty()) }
+            if (studio.studioBrands.size > 1) StudioRow("Switch brand", "${studio.studioBrands.size} brands", YardIcons.ArrowsLeftRight) { studio.showsBrandPicker = true }
         }
 
         StudioGroup("Notifications") {
-            val p = model.push
-            if (p == null) {
+            StudioNotificationsOffCard()
+            val s = model.settings
+            if (s == null) {
                 Box(Modifier.fillMaxWidth().padding(Spacing.l)) { Skeleton(Modifier.fillMaxWidth().height(20.dp)) }
             } else {
-                fun toggle(next: StudioPushChoices) {
+                val p = s.push
+                fun toggle(next: StudioNotificationSettings) {
                     haptics.tick()
                     scope.launch { model.set(next)?.let { haptics.reject(); toast.show(it, Toast.Style.Error) } }
                 }
-                PushRow("New orders", p.orders) { toggle(p.copy(orders = it)) }
-                PushRow("Messages", p.messages) { toggle(p.copy(messages = it)) }
-                PushRow("Low stock", p.lowStock) { toggle(p.copy(lowStock = it)) }
-                PushRow("Payouts", p.payouts) { toggle(p.copy(payouts = it)) }
+                StudioSwitchRow("New orders", p.orders) { toggle(s.copy(push = p.copy(orders = it))) }
+                s.newOrderEmails?.let { on -> StudioSwitchRow("New orders by email", on) { toggle(s.withNewOrderEmails(it)) } }
+                StudioSwitchRow("Messages", p.messages) { toggle(s.copy(push = p.copy(messages = it))) }
+                StudioSwitchRow("Low stock", p.lowStock) { toggle(s.copy(push = p.copy(lowStock = it))) }
+                StudioSwitchRow("Payouts", p.payouts) { toggle(s.copy(push = p.copy(payouts = it))) }
             }
             StudioRow(
                 "Send a test notification",
                 null,
-                Icons.Outlined.NotificationsActive,
+                YardIcons.BellRinging,
                 trailing = if (model.testing) ({ CircularProgressIndicator(color = Color.yard.ink, strokeWidth = 2.dp, modifier = Modifier.size(18.dp)) }) else null,
             ) {
                 scope.launch {
@@ -314,14 +340,14 @@ internal fun StudioMeScreen(model: StudioMeModel) {
         }
 
         StudioGroup(null) {
-            StudioRow("Switch to shopping", "Studio stays a tap away on You", Icons.Outlined.ShoppingBag) {
+            StudioRow("Switch to shopping", "Studio stays a tap away on You", YardIcons.ShoppingBag) {
                 haptics.confirm()
                 studio.leave()
             }
             StudioRow(
                 "Sign out",
                 null,
-                Icons.AutoMirrored.Filled.Logout,
+                YardIcons.SignOut,
                 tint = Color.yard.danger,
                 trailing = if (signingOut) ({ CircularProgressIndicator(color = Color.yard.danger, strokeWidth = 2.dp, modifier = Modifier.size(18.dp)) }) else null,
             ) {
@@ -337,15 +363,19 @@ internal fun StudioMeScreen(model: StudioMeModel) {
     }
 }
 
+/** A switch on a [StudioGroup]. */
 @Composable
-private fun PushRow(title: String, on: Boolean, onChange: (Boolean) -> Unit) {
+internal fun StudioSwitchRow(title: String, on: Boolean, detail: String? = null, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.l, vertical = Spacing.s), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, style = YardFonts.body, color = Color.yard.ink, modifier = Modifier.weight(1f))
-        YardSwitch(on, onChange)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = YardFonts.body, color = Color.yard.ink)
+            if (detail != null) Text(detail, style = YardFonts.caption, color = Color.yard.ink3)
+        }
+        YardSwitch(on, onChange, enabled = enabled)
     }
 }
 
-/** Available to pay out (big) and still pending (small), on the balance card. */
+/** Available to pay out (big) and still pending (small), on the balance card; the eye hides them. */
 @Composable
 private fun BalanceCard(payouts: StudioPayouts?, onOpen: () -> Unit) {
     val haptics = rememberYardHaptics()
@@ -360,20 +390,24 @@ private fun BalanceCard(payouts: StudioPayouts?, onOpen: () -> Unit) {
             .padding(Spacing.l),
         verticalArrangement = Arrangement.spacedBy(Spacing.s),
     ) {
-        Text("Available balance", style = YardFonts.callout, color = white.copy(alpha = 0.75f))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.s)) {
+            Text("Available balance", style = YardFonts.callout, color = white.copy(alpha = 0.75f), modifier = Modifier.weight(1f, fill = false))
+            AmountEyeButton(tint = white, disc = white.copy(alpha = 0.16f))
+        }
         if (payouts == null) {
             Skeleton(Modifier.widthIn(max = 180.dp).fillMaxWidth().height(36.dp))
         } else {
             val b = payouts.balance
-            Text(studioMoney(b.availableMinor, b.currency), style = YardFonts.number(36.sp), color = white)
-            Text(
-                buildString {
-                    append("${studioMoney(b.pendingMinor, b.currency)} pending")
-                    if (b.inPayoutMinor > 0) append(" · ${studioMoney(b.inPayoutMinor, b.currency)} on its way")
-                },
-                style = YardFonts.caption.monospacedDigits(),
-                color = white.copy(alpha = 0.7f),
-            )
+            PrivateAmount(studioMoney(b.availableMinor, b.currency), b.currency, YardFonts.number(36.sp), white, blur = HiddenBlur.big)
+            val small = YardFonts.caption.monospacedDigits()
+            val soft = white.copy(alpha = 0.7f)
+            FlowRow {
+                PrivateLine("${studioMoney(b.pendingMinor, b.currency)} pending", b.currency, small, soft)
+                if (b.inPayoutMinor > 0) {
+                    Text(" · ", style = small, color = soft, modifier = Modifier.clearAndSetSemantics {})
+                    PrivateLine("${studioMoney(b.inPayoutMinor, b.currency)} on its way", b.currency, small, soft)
+                }
+            }
             if (payouts.rules.onHold) Text(payouts.rules.holdReason ?: "Payouts are on hold.", style = YardFonts.caption, color = Color.yard.acid)
         }
     }
@@ -431,7 +465,7 @@ fun StudioPayoutsView() {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(studioMoney(p.amountMinor, p.currency), style = YardFonts.headline.monospacedDigits(), color = Color.yard.ink)
+                            PrivateAmount(studioMoney(p.amountMinor, p.currency), p.currency, YardFonts.headline.monospacedDigits(), Color.yard.ink)
                             Text(Formatters.relative(p.paidAt ?: p.requestedAt), style = YardFonts.caption, color = Color.yard.ink3)
                             (p.lastError ?: p.rejectReason)?.let { Text(it, style = YardFonts.caption, color = Color.yard.danger) }
                         }
@@ -480,7 +514,7 @@ fun StudioInboxView() {
         when {
             p == null && error != null -> EmptyState.Error(error.orEmpty(), Modifier.weight(1f)) { load() }
             p == null -> Column(Modifier.padding(Spacing.gutter), verticalArrangement = Arrangement.spacedBy(Spacing.s)) { repeat(4) { Skeleton(Modifier.fillMaxWidth().height(64.dp)) } }
-            p.items.isEmpty() -> EmptyState("No messages yet", Modifier.weight(1f), message = "When a customer writes to your shop, it lands here.", icon = Icons.Outlined.ChatBubbleOutline)
+            p.items.isEmpty() -> EmptyState("No messages yet", Modifier.weight(1f), message = "When a customer writes to your shop, it lands here.", icon = YardIcons.ChatsCircle)
             else -> LazyColumn(Modifier.weight(1f).navigationBarsPadding(), contentPadding = PaddingValues(Spacing.gutter), verticalArrangement = Arrangement.spacedBy(Spacing.s)) {
                 items(p.items, key = { it.id }) { c -> ConversationRow(c) { nav.push(StudioRoute.Thread(c.id)) } }
             }
@@ -570,7 +604,7 @@ fun StudioThreadView(conversationId: String?) {
                     if (conversationId == null) "Write to Yard Support" else "No messages",
                     Modifier.fillMaxSize(),
                     message = if (conversationId == null) "Questions about Studio, payouts or your shop. Yard's team replies here." else null,
-                    icon = Icons.Outlined.SupportAgent,
+                    icon = YardIcons.Lifebuoy,
                 )
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
@@ -628,7 +662,7 @@ fun StudioThreadView(conversationId: String?) {
                     if (sending) {
                         CircularProgressIndicator(color = Color.yard.onAcid, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                     } else {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, tint = if (draft.isBlank()) Color.yard.ink3 else Color.yard.onAcid)
+                        Icon(YardIcons.PaperPlaneTilt, contentDescription = null, tint = if (draft.isBlank()) Color.yard.ink3 else Color.yard.onAcid, modifier = Modifier.size(20.dp))
                     }
                 }
             }

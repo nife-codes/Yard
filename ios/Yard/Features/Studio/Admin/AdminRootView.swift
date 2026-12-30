@@ -1,36 +1,22 @@
 import SwiftUI
 
-/// Admin mode: the sign-in step when no admin session is open, else the tabs the admin's role
-/// allows (Home, up to three queues, Me) under the floating bar. Presented full screen over Studio
-/// or the shopper app; the only way out is Home's Close Admin.
+/// Admin mode: the tabs the admin's role allows (Home, up to three queues, Me) under the floating
+/// bar. Presented full screen over Studio or the shopper app, with an admin session only; it closes
+/// with Home's Close Admin, or when the session ends (the plain background while it slides away).
 @MainActor
 struct AdminRootView: View {
     @Environment(AdminStore.self) private var admin
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var checked = false
 
     var body: some View {
         ZStack {
+            Color.yard.bg.ignoresSafeArea()
             if admin.isSignedIn {
                 AdminTabsShell()
-                    .transition(.opacity)
-            } else if checked {
-                NavigationStack {
-                    AdminSignInView()
-                }
-                .transition(.opacity)
-            } else {
-                ProgressView()
-                    .tint(Color.yard.ink)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .animation(Motion.resolved(Motion.crossfade, reduceMotion: reduceMotion), value: admin.isSignedIn)
-        .background(Color.yard.bg.ignoresSafeArea())
-        .task {
-            await admin.refresh()
-            checked = true
-        }
+        // Studio's icon set inside the shared components too (error states, sheets).
+        .environment(\.yardIconSet, .yard)
+        .task { await admin.refresh() }
     }
 }
 
@@ -49,18 +35,21 @@ struct AdminTabsShell: View {
             ForEach(admin.tabs) { tab in
                 if visited.contains(tab) {
                     stack(tab)
+                        .environment(\.screenPlace, .admin(tab))
                         .opacity(admin.selectedTab == tab ? 1 : 0)
                         .allowsHitTesting(admin.selectedTab == tab)
                         .accessibilityHidden(admin.selectedTab != tab)
                 }
             }
             if admin.depth == 0 {
+                YardTabBarFade()
+                    .transition(.opacity)
                 YardFloatingTabBar(
                     tabs: admin.tabs,
                     selected: admin.selectedTab,
                     title: { $0.title },
-                    image: { $0.systemImage },
-                    selectedImage: { $0.selectedSystemImage },
+                    icon: { $0.icon },
+                    selectedIcon: { $0.selectedIcon },
                     badge: { admin.badge(for: $0) },
                     onSelect: { admin.select($0) }
                 )
@@ -80,6 +69,7 @@ struct AdminTabsShell: View {
             set: { admin.setPath($0, for: tab) }
         )) {
             root(tab)
+                .watchedScreen(tab.sitePath, isRoot: true)
                 .adminDestinations()
                 .safeAreaPadding(.bottom, Spacing.tabPillClearance)
         }
@@ -102,20 +92,23 @@ extension View {
     @MainActor
     func adminDestinations() -> some View {
         navigationDestination(for: AdminRoute.self) { route in
-            switch route {
-            case .page(let page): AdminPageView(page: page)
-            case .onboardWebsite: AdminWebsiteOnboardView()
-            case .onboardByHand: AdminManualOnboardView()
-            case .claim(let brandId): AdminClaimLinkView(brandId: brandId)
-            case .payout(let id): AdminPayoutDetailView(payoutId: id)
-            case .supportCase(let id): AdminSupportThreadView(caseId: id)
-            case .user(let id, let name): AdminUserDetailView(userId: id, name: name)
+            Group {
+                switch route {
+                case .page(let page): AdminPageView(page: page)
+                case .onboardWebsite: AdminWebsiteOnboardView()
+                case .onboardByHand: AdminManualOnboardView()
+                case .claim(let brandId): AdminClaimLinkView(brandId: brandId)
+                case .payout(let id): AdminPayoutDetailView(payoutId: id)
+                case .supportCase(let id): AdminSupportThreadView(caseId: id)
+                case .user(let id, let name): AdminUserDetailView(userId: id, name: name)
+                }
             }
+            .watchedScreen(route.sitePath)
         }
     }
 }
 
-/// A page pushed from a Home tile or row, or from Me's Tools (its usual frame: title and back).
+/// A page pushed from a Home action or row, or from Me's Tools (its usual frame: title and back).
 @MainActor
 struct AdminPageView: View {
     let page: AdminPage
